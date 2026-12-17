@@ -432,8 +432,8 @@ def fetch_tender_attachments(
     return attachments_from_page(BeautifulSoup(html, "html.parser"), tender_url)
 
 
-def parse_tender_details_html(html: str) -> dict[str, Any]:
-    soup = BeautifulSoup(html, "html.parser")
+def parse_tender_details_html(html: str | BeautifulSoup) -> dict[str, Any]:
+    soup = html if isinstance(html, BeautifulSoup) else BeautifulSoup(html, "html.parser")
 
     contacts = {"name": "", "phone": "", "email": ""}
     delivery_terms = ""
@@ -637,7 +637,13 @@ def fetch_tender_details(
     *,
     verify_ssl: bool | None = None,
 ) -> dict[str, Any]:
-    return parse_tender_details_html(fetch_tender_html(tender_url, verify_ssl=verify_ssl))
+    html = fetch_tender_html(tender_url, verify_ssl=verify_ssl)
+    return details_with_files(html, tender_url)
+
+
+def details_with_files(html: str, tender_url: str) -> dict[str, Any]:
+    soup = BeautifulSoup(html, "html.parser")
+    return {**parse_tender_details_html(soup), "attachments": attachments_from_page(soup, tender_url)}
 
 
 def parse_tender_result_html(html: str) -> dict[str, Any] | None:

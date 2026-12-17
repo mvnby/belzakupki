@@ -553,6 +553,13 @@ def test_document_download_validates_each_redirect(monkeypatch):
         "https://example.org/files/start.doc", "https://example.org/files/final.doc",
     ]
 
+    for partial in (Response(206), Response(200, {"content-range": "bytes 0-1/4"}),
+                    Response(200, {"content-length": "10"}, [b"cut"])):
+        Client.responses = [partial]
+        with pytest.raises(HTTPException, match="document response"):
+            list(opportunities._download_document(
+                "test_source", "https://example.org/files/start.doc", "https://example.org",
+            ))
     Client.requested_urls = []
     Client.responses = [Response(302, {"location": "https://127.0.0.1/private"})]
     with pytest.raises(HTTPException, match="redirect is unavailable"):
@@ -640,3 +647,53 @@ def test_source_denial_before_stream_returns_503(monkeypatch):
         opportunities._tender_document_response(SimpleNamespace(source=source), "1", None)
     assert error.value.status_code == 503
     denied.assert_called_once()
+
+
+@pytest.mark.parametrize("market", [False, True])
+def test_recovered_gias_cached_download_requires_current_scope_and_procedure(integration, tmp_path, monkeypatch, market):
+    from worker.document_cache import store_document
+    from worker.sources.originals import document_id
+
+    client, session, matches, headers = integration
+    monkeypatch.setenv("DOCUMENT_CACHE_DIR", str(tmp_path))
+    if market:
+        monkeypatch.setenv("INTEGRATION_MARKET_PROFILE_IDS", str(matches[0].profile_id))
+    tender = matches[0].tender
+    tender.source.code, tender.source.base_url = "gias_by", "https://gias.by"
+    tender.url = "https://gias.by/gias/#/purchase/current/123"
+    tender.external_id = "123"
+    origin = "https://goszakupki.by/request/view/456"
+    file = "https://goszakupki.by/request/get-file/456?c=detail&f=1&download=1"
+    doc = document_id("TZ.pdf", file)
+    tender.raw_data = {"raw_data": {"purchaseGiasId": "123", "auctionUrl": origin,
+                        "links": [{"name": "TZ.pdf", "link": file}, {"name": "x", "link": "https://evil.test"}]}}
+    session.commit()
+    assert store_document(origin, doc, [b"%PDF-1.6"])
+    monkeypatch.setattr("apps.api.opportunities._download_document", Mock(side_effect=AssertionError))
+    base = "/api/v1/" + ("tender-market/" if market else "") + "tenders/gias_by/"
+    endpoint = base + "123"
+    data = client.get(endpoint, headers=headers).json()
+    assert data["documents_source_url"] == origin and data["source_url"] == tender.url
+    assert not data["document_inventory_complete"]
+    assert [row["id"] for row in data["documents"]] == [doc]
+    path = "/documents/" + doc
+    assert client.get(endpoint + path, headers=headers).content == b"%PDF-1.6"
+    assert client.get(base + matches[1].tender.external_id + path, headers=headers).status_code == 404
+    tender.raw_data = {**tender.raw_data, "canonical_reference_conflict": True}
+    session.commit()
+    assert client.get(endpoint + path, headers=headers).status_code == 404
+
+
+def test_native_inventory_rejects_another_kind_with_the_same_id(integration):
+    client, session, matches, headers = integration
+    tender = matches[0].tender
+    tender.source.code, tender.source.base_url = "goszakupki_by", "https://goszakupki.by"
+    tender.url = "https://goszakupki.by/request/view/456"
+    tender.external_id = "456"
+    file = "https://goszakupki.by/request/get-file/456?c=detail&f=1&download=1"
+    tender.raw_data = {"attachments": [{"name": "spec.pdf", "url": file},
+                                      {"name": "wrong.pdf", "url": file.replace("request", "auction")}]}
+    session.commit()
+    data = client.get("/api/v1/tenders/goszakupki_by/456", headers=headers).json()
+    assert [row["name"] for row in data["documents"]] == ["spec.pdf"]
+    assert not data["document_inventory_complete"]

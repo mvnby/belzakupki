@@ -214,3 +214,28 @@ without stamping a complete run. The two unaffected sources continue.
 For Goszakupki look for a coverage warning if the previous page markers
 disappeared or the scan reached 60 pages. The bounded scan cannot guarantee
 recovery of notices removed from the registry.
+
+## GIAS recovery
+
+Release the Kitlane consumer first. No schema or manual data migration is
+needed. The global job runs recovery after notifications every 30 minutes.
+Inspect the worker log entry `Public evidence recovery` for checked and
+updated records, page requests, saved files, failures and Goszakupki availability.
+New deployments should check the existing Redis pause keys, counts of recent
+matched GIAS records with provider links but no saved attachments, and free
+disk space before rollout. Recheck after the first global job and after the
+first successful source probe. An upstream block can leave the file count at
+zero even when metadata recovery succeeds. Never reset a pending probe.
+
+The worker scans up to 48 open and 64 recent closed matches per pass, with
+priority for missing indexes. It starts at most six GIAS detail requests,
+eight original pages and twelve downloads per pass. The archive has a reserved
+share. Failed work rotates behind unserved records. Search or detail timeouts
+do not cause a second AI evaluation or notification during recovery.
+
+The Compose volume `document_cache` is mounted at `DOCUMENT_CACHE_DIR` with
+write access for the worker and read-only access for the API. Files expire
+after 31 days. Storage is limited to 512 MiB and 8192 entries, with a 1 GiB
+free-space reserve. Cache eviction leaves order attachments untouched.
+Rollback by deploying the previous collector SHA before rolling back Kitlane.
+The previous version ignores the new JSON fields and volume.

@@ -77,6 +77,7 @@ def request_handler(monkeypatch):
 
 @pytest.mark.parametrize(("status", "text"), [
     (403, "Denied"),
+    (429, "Rate limited"),
     (200, "<HTML><TITLE> Verification </TITLE></HTML>"),
     (200, "<title>Access denied</title>"),
     (200, "<h1>HosterGuard</h1>"),

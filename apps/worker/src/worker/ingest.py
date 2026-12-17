@@ -25,6 +25,7 @@ from worker.resource_limits import positive_int_env
 from worker.sources.base import parse_deadline_string
 from worker.sources.region_codes import GOSZAKUPKI_REGION_MAP
 from worker.sources.canonical import preserve_canonical_reference
+from worker.sources.originals import retain_details, preserve_files
 from worker.sources.goszakupki_by import (
     BASE_URL,
     fetch_hvac_vitebsk_tenders,
@@ -172,13 +173,16 @@ def upsert_tender(
         return tender, False
 
     tender.title = item["title"]
-    tender.customer_name = item.get("customer_name")
+    tender.customer_name = item.get("customer_name") or (tender.customer_name if source.code == "gias_by" else None)
     tender.url = item["url"]
-    tender.status = item.get("status", tender.status)
+    tender.status = item.get("status") or tender.status
     tender.raw_data = make_json_serializable(
-        preserve_canonical_reference(source.code, item, tender.raw_data)
+        retain_details(source.code, preserve_canonical_reference(source.code, item, tender.raw_data), tender.raw_data)
     )
     tender.content_hash = item_hash
+    if source.code == "gias_by" and not item.get("gias_detail_complete"):
+        deadline_dt = deadline_dt or tender.deadline_at
+        published_dt = published_dt or tender.published_at
     tender.deadline_at = deadline_dt
     tender.published_at = published_dt
 
@@ -332,6 +336,9 @@ def enrich_tender_if_needed(
             details = fetch_tender_details(tender.url)
             
             raw_data = dict(tender.raw_data or {})
+            if source_code == SOURCE_CODE:
+                # A partially rendered page must not destroy the last complete snapshot.
+                details = retain_details(source_code, {**details, "url": tender.url}, raw_data)
             raw_data.update(details)
             tender.raw_data = preserve_canonical_reference(source_code, raw_data, tender.raw_data)
             session.add(tender)
@@ -562,6 +569,7 @@ def ingest_gias_tenders(
     limit: int | None = None,
     commit: bool = True,
     market_only: bool = False,
+    scan=None,
 ) -> IngestStats:
     """Сбор тендеров с ГИАС (gias.by)."""
     from worker.sources.gias_by import (
@@ -583,7 +591,7 @@ def ingest_gias_tenders(
     elif profiles is not None:
         items = fetch_gias_dynamic(profiles, limit=limit)
     else:
-        items = fetch_gias(limit=limit)
+        items = fetch_gias(limit=limit, scan=scan) if scan else fetch_gias(limit=limit)
 
     created = 0
     updated = 0
@@ -809,7 +817,11 @@ def run_ai_analysis_for_new_matches(
                 logger.info(f"Found {len(attachments)} attachments for tender {tender.id}")
 
                 raw_data = dict(tender.raw_data or {})
-                raw_data["attachments"] = attachments
+                if source_code != "gias_by" and (attachments or not raw_data.get("attachments")):
+                    if source_code == SOURCE_CODE:
+                        raw_data = preserve_files(tender.url, {**raw_data, "attachments": attachments}, raw_data)
+                    else:
+                        raw_data["attachments"] = attachments
                 tender.raw_data = raw_data
                 session.add(tender)
 

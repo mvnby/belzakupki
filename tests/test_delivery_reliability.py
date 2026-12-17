@@ -129,8 +129,12 @@ def test_analysis_charges_one_completed_match(database, monkeypatch, stage_one, 
     monkeypatch.setattr(deepseek_client, "analyze_tender_relevance", second)
     with Session(database) as session:
         tenant, matches = seed(session)
+        saved = [{"url": "https://goszakupki.by/request/get-file/123?c=detail&f=1&download=1", "name": "a.pdf"}]
+        matches[0].tender.raw_data = {"attachments": saved}
+        session.commit()
         run_ai_analysis_for_new_matches(session, "gias_by")
         session.commit()
+        assert matches[0].tender.raw_data["attachments"] == saved
         assert tenant.ai_credits_used == 2 + spent
         assert matches[0].ai_relevance is relevance
     assert first.call_args.kwargs["tenant_id"] == tenant.id
@@ -408,3 +412,29 @@ def test_retry_migration_preserves_existing_logs(postgres_schema, monkeypatch):
         assert log.attempt_count == 0 and log.next_attempt_at is None
     command.downgrade(config, "7f6e8d9c0b1a")
     command.upgrade(config, "head")
+
+
+def test_recovery_uses_existing_match_without_another_delivery_or_charge(database):
+    from worker.recovery import recover
+
+    with Session(database) as session:
+        tenant, matches = seed(session, confirmed=True)
+        tender = matches[0].tender
+        gos = TenderSource(name="GOS", code="goszakupki_by", base_url="https://goszakupki.by")
+        session.add(gos)
+        link = "https://goszakupki.by/request/get-file/123?c=detail&f=1&download=1"
+        tender.raw_data = {
+            "gias_detail_complete": True, "attachments": [],
+            "raw_data": {"purchaseGiasId": tender.external_id, "auctionUrl": "https://goszakupki.by/request/view/123",
+                         "links": [{"name": "a.pdf", "link": link}]},
+        }
+        session.commit()
+        redis = Mock()
+        redis.mget.return_value = [None]
+        redis.exists.return_value = 1
+        stats = recover(session, redis)
+        assert stats["updated"] == 1 and not stats["errors"]
+        assert tender.raw_data["attachments"] == [{"name": "a.pdf", "url": link}]
+        assert tenant.ai_credits_used == 2
+        assert session.scalar(select(func.count(TenderMatch.id))) == 1
+        assert not session.scalar(select(func.count(NotificationLog.id)))
