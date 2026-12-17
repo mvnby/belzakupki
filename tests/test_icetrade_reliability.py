@@ -19,6 +19,13 @@ from worker.sources.icetrade_by import (
 )
 
 
+@pytest.fixture(autouse=True)
+def available_guard(monkeypatch):
+    redis = MagicMock()
+    redis.exists.return_value = 0
+    monkeypatch.setattr("worker.source_guard._redis", lambda: redis)
+
+
 @pytest.mark.parametrize("search", [None, IcetradeSearch(text="кондиционер", regions=("2",))])
 def test_search_includes_current_procurement_types_without_losing_profile_filters(search):
     params = parse_qs(urlsplit(build_search_url(search)).query)

@@ -13,12 +13,13 @@ from sqlalchemy.orm import Session, joinedload
 from apps.api.auth import signing_secret
 from apps.api.opportunities import (
     NativeTenderLot, TenderDetail, _document_links, _safe_source_url, _saved_lots_summary, _scoped_tender,
-    _tender_detail_response, _tender_document_response, cursor_after, integration_tenant, utc,
+    _tender_detail_response, _tender_document_response, cursor_claims, integration_tenant, utc,
 )
 from belzakupki_db.integration_scope import market_profile_ids
 from belzakupki_db.models import SearchProfile, Tender, TenderMatch, TenderSource
 from belzakupki_db.session import get_session
 from worker.sources.canonical import tender_canonical_url
+from worker.source_health import market_health
 
 router = APIRouter(prefix="/api/v1/tender-market", tags=["Tender Market"])
 _PUBLIC_SOURCES = {"goszakupki_by", "gias_by", "icetrade_by", "butb_by"}
@@ -26,7 +27,6 @@ _OPEN_STATES = {
     "posted", "active", "open", "подача предложений", "подача документов/сведений",
     "подача предложений / документов",
 }
-_RECENT_CHANGE_WINDOW = timedelta(days=1)
 _NO_DEADLINE_WINDOW = timedelta(days=30)
 
 
@@ -44,7 +44,15 @@ class MarketPublication(BaseModel):
     lot_inventory_complete: bool
 
 
+class SourceHealth(BaseModel):
+    source: str
+    state: str
+    last_success_at: datetime | None
+
+
 class MarketPage(BaseModel):
+    history_days: int
+    source_health: list[SourceHealth]
     items: list[MarketPublication]
     next_cursor: str | None
     has_more: bool
@@ -78,13 +86,19 @@ def _audience(profile_ids: tuple[int, ...]) -> str:
 def publications(
     cursor: str | None = Query(None, max_length=2048),
     limit: int = Query(100, ge=1, le=100),
+    history_days: int = Query(1, ge=1, le=30),
     tenant_id: int = Depends(integration_tenant),
     session: Session = Depends(get_session),
 ) -> MarketPage:
     """List public candidates from the configured market profiles, including lifecycle updates."""
     profile_ids = _profile_ids(session, tenant_id)
     audience = _audience(profile_ids)
-    after_id = cursor_after(cursor, tenant_id, audience=audience)
+    claims = cursor_claims(cursor, tenant_id, audience=audience)
+    after_id = claims["after_id"]
+    if cursor:
+        history_days = claims.get("history_days", 1)
+    if history_days not in (1, 30):
+        raise HTTPException(422, "Unsupported history window")
     now = datetime.now(timezone.utc)
     open_state = func.lower(func.trim(Tender.status)).in_(_OPEN_STATES)
     fresh = or_(
@@ -92,12 +106,17 @@ def publications(
         and_(Tender.deadline_at.is_(None), func.coalesce(Tender.published_at, Tender.created_at) >= now - _NO_DEADLINE_WINDOW),
     )
     active = and_(TenderSource.is_active.is_(True), open_state, fresh).label("market_active")
+    cutoff = now - timedelta(days=history_days)
+    recent = Tender.updated_at >= cutoff
+    if history_days == 30:
+        # A long-lived invitation can expire without a new edit.
+        recent = or_(recent, Tender.deadline_at.between(cutoff, now))
     rows = list(session.execute(
         select(TenderMatch, active).join(TenderMatch.profile).join(TenderMatch.tender).join(Tender.source)
         .where(SearchProfile.tenant_id == tenant_id, SearchProfile.is_active.is_(True),
                TenderMatch.profile_id.in_(profile_ids),
                TenderSource.code.in_(_PUBLIC_SOURCES), TenderMatch.id > after_id,
-               or_(active, Tender.updated_at >= now - _RECENT_CHANGE_WINDOW))
+               or_(active, recent))
         .options(joinedload(TenderMatch.profile), joinedload(TenderMatch.tender).joinedload(Tender.source))
         .order_by(TenderMatch.id).limit(limit + 1)
     ))
@@ -122,10 +141,11 @@ def publications(
             lots=lots, lot_inventory_complete=complete,
         ))
     next_cursor = jwt.encode(
-        {"aud": audience, "tenant_id": tenant_id, "after_id": rows[-1][0].id},
+        {"aud": audience, "tenant_id": tenant_id, "after_id": rows[-1][0].id, "history_days": history_days},
         signing_secret(), algorithm="HS256",
     ) if has_more else None
-    return MarketPage(items=items, has_more=has_more, next_cursor=next_cursor)
+    return MarketPage(items=items, has_more=has_more, next_cursor=next_cursor,
+                      history_days=history_days, source_health=market_health(profile_ids))
 
 
 def _market_tender(source_code: str, external_id: str, tenant_id: int, session: Session) -> Tender:

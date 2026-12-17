@@ -33,6 +33,7 @@ def test_market_searches_share_the_notice_limit(source, search_class, monkeypatc
     client.get.side_effect = get
     client.__enter__.return_value = client
     if source is goszakupki_by:
+        monkeypatch.setattr(goszakupki_by, "guard", Mock())
         monkeypatch.setattr(goszakupki_by.httpx, "Client", Mock(return_value=client))
     else:
         monkeypatch.setattr(icetrade_by, "_create_client", Mock(return_value=client))

@@ -291,8 +291,18 @@ def test_worker_ai_credit_increment_on_success(client_and_session):
 
     with patch.dict("os.environ", {"DEEPSEEK_TOKEN": "valid-token"}):
         with patch("worker.analyzer.deepseek_client.analyze_relevance_by_metadata", mock_stage_1):
-            run_ai_analysis_for_new_matches(session, "goszakupki_by")
-            session.commit()
+            from worker.source_guard import SourceBlocked
+
+            with patch("worker.ingest.guard_for") as guard:
+                guard.return_value.ensure_available.side_effect = SourceBlocked()
+                run_ai_analysis_for_new_matches(session, "goszakupki_by")
+                session.commit()
+                mock_stage_1.assert_not_called()
+                assert tenant.ai_credits_used == 2
+                assert session.get(TenderMatch, match.id).ai_relevance is None
+                guard.return_value.ensure_available.side_effect = None
+                run_ai_analysis_for_new_matches(session, "goszakupki_by")
+                session.commit()
 
     # Check credits incremented to 3, and match rejected
     updated_match = session.get(TenderMatch, match.id)

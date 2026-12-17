@@ -12,10 +12,12 @@ import httpx
 from bs4 import BeautifulSoup
 from tenacity import retry, stop_after_attempt, wait_exponential, retry_if_exception
 
+from worker.source_guard import SourceBlocked, guard_for
 from worker.sources.base import extract_external_id, normalize_html_text, select_search_results
-from worker.sources.canonical import normalize_procurement_url
+from worker.sources.canonical import normalize_procurement_url, tender_canonical_url
 from worker.sources.region_codes import ICETRADE_REGION_MAP, map_regions
 
+_GUARD = guard_for("icetrade_by")
 BASE_URL = "https://icetrade.by"
 URL = f"{BASE_URL}/search/auctions"
 VITEBSK_REGION_ID = "2"
@@ -58,9 +60,10 @@ class IcetradeSearch:
         return "; ".join(parts) or "posted"
 
 
-def should_verify_ssl() -> bool:
-    value = os.getenv("GOSZAKUPKI_VERIFY_SSL", "true").casefold()
-    return value not in {"0", "false", "no"}
+def should_verify_ssl():
+    from worker.sources.verified_tls import procurement_tls
+
+    return procurement_tls()
 
 
 def build_headers() -> dict[str, str]:
@@ -108,14 +111,38 @@ def _execute_request(
     url: str,
     **kwargs,
 ) -> httpx.Response:
+    probe = None
+    if url == build_search_url(None):
+        probe = _GUARD.claim_probe()
+    else:
+        _GUARD.ensure_available()
+
     _apply_throttling()
+    if probe is not None:
+        kwargs["follow_redirects"] = False
+    else:
+        # A concurrent worker may have reported a denial during throttling.
+        _GUARD.ensure_available()
     headers = kwargs.pop("headers", None) or {}
     headers.update(build_headers())
     kwargs["headers"] = headers
     
     logger.debug(f"IceTrade request: {method} {url} with User-Agent: {headers.get('User-Agent')}")
-    response = client.request(method, url, **kwargs)
-    response.raise_for_status()
+    try:
+        response = client.request(method, url, **kwargs)
+        _GUARD.check_response(response)
+        response.raise_for_status()
+    except httpx.HTTPError as error:
+        if probe is not None:
+            # One request per probe, including transient failures.
+            raise SourceBlocked("IceTrade probe failed") from error
+        raise
+
+    if probe is not None:
+        rows = parse_tenders_html(response.text)
+        if not any(tender_canonical_url("icetrade_by", row["url"], {}) for row in rows):
+            raise SourceBlocked("IceTrade probe returned no valid listings")
+        _GUARD.complete_probe(probe)
     return response
 
 
@@ -231,6 +258,13 @@ def parse_tenders_html(
     return tenders
 
 
+def _search_rows(html: str, **kwargs) -> list[dict]:
+    items = parse_tenders_html(html, **kwargs)
+    if not items and not BeautifulSoup(html, "lxml").select_one("table#auctions-list"):
+        raise RuntimeError("Unexpected IceTrade listing")
+    return items
+
+
 def fetch_tenders(
     limit: int | None = None,
     *,
@@ -250,7 +284,7 @@ def fetch_tenders(
                 break
 
             response = _execute_request(client, "GET", build_search_url(search, page=page))
-            items = parse_tenders_html(response.text, limit=remaining, search=search)
+            items = _search_rows(response.text, limit=remaining, search=search)
             if not items:
                 break
 
@@ -279,7 +313,7 @@ def fetch_tenders_for_searches(
         def pages():
             for search in searches:
                 response = _execute_request(client, "GET", build_search_url(search))
-                yield parse_tenders_html(response.text, search=search)
+                yield _search_rows(response.text, search=search)
 
         return select_search_results(pages(), limit, balanced=balanced)
 
@@ -527,17 +561,8 @@ def fetch_tender_details(
     verify_ssl: bool | None = None,
 ) -> dict[str, Any]:
     verify = should_verify_ssl() if verify_ssl is None else verify_ssl
-    headers = build_headers()
-    
-    with httpx.Client(
-        follow_redirects=True,
-        headers=headers,
-        timeout=15,
-        verify=verify,
-    ) as client:
-        response = client.get(tender_url)
-        response.raise_for_status()
-        
+    with _create_client(verify) as client:
+        response = _execute_request(client, "GET", tender_url)
         return parse_tender_details_html(response.text)
 
 

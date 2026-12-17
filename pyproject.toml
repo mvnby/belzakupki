@@ -63,3 +63,6 @@ belzakupki-ingest-gias = "worker.cli:ingest_gias"
 
 [tool.setuptools.packages.find]
 where = ["packages/db", "apps/worker/src"]
+
+[tool.setuptools.package-data]
+"worker.sources" = ["gsgccr46alphasslca2025.pem"]

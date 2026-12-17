@@ -10,10 +10,16 @@ from urllib.parse import urlencode, urljoin
 import httpx
 from bs4 import BeautifulSoup
 
+from worker.source_guard import SourceBlocked, guard_for
+from worker.sources.canonical import normalize_procurement_url
 from worker.sources.base import extract_external_id, normalize_html_text, select_search_results
 from worker.sources.goszakupki_lots import native_lots
+from worker.sources.goszakupki_scan import (
+    GOSZAKUPKI_PROFILE_LIMIT, GOSZAKUPKI_SCAN_LIMIT, GoszakupkiScan, PAGE_SIZE,
+)
 from worker.sources.region_codes import GOSZAKUPKI_REGION_MAP, map_regions
 
+guard = guard_for("goszakupki_by")
 BASE_URL = "https://goszakupki.by"
 URL = f"{BASE_URL}/tenders/posted"
 USER_AGENT = "belzakupki/0.1 (+https://github.com/mvnby/belzakupki)"
@@ -53,10 +59,10 @@ class GoszakupkiSearch:
         return "; ".join(parts) or "posted"
 
 
-def should_verify_ssl() -> bool:
-    value = os.getenv("GOSZAKUPKI_VERIFY_SSL", "true").casefold()
+def should_verify_ssl():
+    from worker.sources.verified_tls import procurement_tls
 
-    return value not in {"0", "false", "no"}
+    return procurement_tls()
 
 
 def build_headers() -> dict[str, str]:
@@ -104,13 +110,13 @@ def build_search_url(search: GoszakupkiSearch | None, page: int | None = None) -
 
 
 def parse_tenders_html(
-    html: str,
+    html: str | BeautifulSoup,
     *,
     limit: int | None = None,
     base_url: str = BASE_URL,
     search: GoszakupkiSearch | None = None,
 ) -> list[dict]:
-    soup = BeautifulSoup(html, "lxml")
+    soup = html if isinstance(html, BeautifulSoup) else BeautifulSoup(html, "lxml")
     tenders: list[dict] = []
 
     rows = soup.select("table tbody tr")
@@ -165,51 +171,100 @@ def parse_tenders_html(
     return tenders
 
 
+def _get(client: httpx.Client, url: str) -> httpx.Response:
+    guard.ensure_available()
+    response = client.get(url)
+    guard.check_response(response)
+    response.raise_for_status()
+    return response
+
+
+def _global_start(client: httpx.Client) -> str | None:
+    token = guard.claim_probe()
+    if token is None:
+        _get(client, BASE_URL)
+        return None
+
+    # A probe owns a single request. Do not warm up or follow redirects.
+    try:
+        response = client.get(URL, follow_redirects=False)
+        guard.check_response(response)
+        response.raise_for_status()
+        rows, _ = _scan_page(response.text, None, 1)
+        if not rows or not all(
+            (normalize_procurement_url(row["url"]) or "").startswith(BASE_URL + "/") for row in rows
+        ):
+            raise SourceBlocked("Goszakupki probe returned no valid listings")
+    except SourceBlocked:
+        raise
+    except (httpx.HTTPError, RuntimeError) as error:
+        raise SourceBlocked("Goszakupki probe failed") from error
+    guard.complete_probe(token)
+    return response.text
+
+
+def _listing(client: httpx.Client, search: GoszakupkiSearch | None, page: int) -> str:
+    response = _get(client, build_search_url(search, page=page))
+    if response.url.path == "/site/login":
+        raise RuntimeError("goszakupki.by redirected to login after session warm-up")
+    return response.text
+
+
+def _scan_page(html: str, search: GoszakupkiSearch | None, page: int):
+    soup = BeautifulSoup(html, "lxml")
+    active = soup.select_one(".pagination .active")
+    if active and active.get_text(strip=True) != str(page):
+        raise RuntimeError("Goszakupki returned an unexpected page")
+    rows = parse_tenders_html(soup, search=search)
+    expected = soup.select("table tbody tr[data-key]")
+    if expected and len(rows) != len(expected):
+        raise RuntimeError("Incomplete Goszakupki listing")
+    if not rows and not soup.select_one("table tbody .empty"):
+        raise RuntimeError("Unrecognised Goszakupki listing")
+    has_next = bool(soup.select_one(".pagination .next a[href]"))
+    if has_next and len(rows) != PAGE_SIZE:
+        raise RuntimeError("Short Goszakupki page before the end of the listing")
+    return rows, has_next
+
+
 def fetch_tenders(
     limit: int | None = None,
     *,
     search: GoszakupkiSearch | None = None,
     verify_ssl: bool | None = None,
+    scan: GoszakupkiScan | None = None,
 ) -> list[dict]:
     verify = should_verify_ssl() if verify_ssl is None else verify_ssl
-    tenders: list[dict] = []
-    seen_external_ids: set[str] = set()
-
-    pages_to_fetch = 1 if search is not None else 3
-
     with httpx.Client(
         follow_redirects=True,
         headers=build_headers(),
         timeout=10,
         verify=verify,
     ) as client:
-        client.get(BASE_URL).raise_for_status()
+        first = None
+        if search is None:
+            first = _global_start(client)
+        else:
+            _get(client, BASE_URL)
 
-        for page in range(1, pages_to_fetch + 1):
-            remaining = None if limit is None else limit - len(tenders)
-            if remaining is not None and remaining <= 0:
-                break
+        def listing(page):
+            return first if page == 1 and first is not None else _listing(client, search, page)
 
-            response = client.get(build_search_url(search, page=page))
-            response.raise_for_status()
+        if scan is not None:
+            return scan.collect(
+                [search], lambda term, page: _scan_page(listing(page), term, page),
+                limit=GOSZAKUPKI_SCAN_LIMIT if limit is None else limit, balanced=False,
+            )
 
-            if response.url.path == "/site/login":
-                raise RuntimeError(
-                    "goszakupki.by redirected to login after session warm-up"
-                )
+        def pages():
+            pages_to_fetch = 1 if search is not None else 3
+            for page in range(1, pages_to_fetch + 1):
+                rows = parse_tenders_html(listing(page), search=search)
+                if not rows:
+                    break
+                yield rows
 
-            items = parse_tenders_html(response.text, limit=remaining, search=search)
-            if not items:
-                break
-
-            for item in items:
-                external_id = item["external_id"]
-                if external_id in seen_external_ids:
-                    continue
-                seen_external_ids.add(external_id)
-                tenders.append(item)
-
-    return tenders
+        return select_search_results(pages(), limit, balanced=False)
 
 
 def fetch_tenders_for_searches(
@@ -218,6 +273,7 @@ def fetch_tenders_for_searches(
     limit: int | None = None,
     verify_ssl: bool | None = None,
     balanced: bool = False,
+    scan: GoszakupkiScan | None = None,
 ) -> list[dict]:
     verify = should_verify_ssl() if verify_ssl is None else verify_ssl
     if balanced:
@@ -229,15 +285,17 @@ def fetch_tenders_for_searches(
         timeout=10,
         verify=verify,
     ) as client:
-        client.get(BASE_URL).raise_for_status()
+        _get(client, BASE_URL)
+
+        if scan is not None:
+            return scan.collect(
+                searches, lambda term, page: _scan_page(_listing(client, term, page), term, page),
+                limit=GOSZAKUPKI_PROFILE_LIMIT if limit is None else limit, balanced=balanced,
+            )
 
         def pages():
             for search in searches:
-                response = client.get(build_search_url(search))
-                response.raise_for_status()
-                if response.url.path == "/site/login":
-                    raise RuntimeError("goszakupki.by redirected to login after session warm-up")
-                yield parse_tenders_html(response.text, search=search)
+                yield parse_tenders_html(_listing(client, search, 1), search=search)
 
         return select_search_results(pages(), limit, balanced=balanced)
 
@@ -297,12 +355,14 @@ def fetch_dynamic_tenders(
     *,
     verify_ssl: bool | None = None,
     balanced: bool = False,
+    scan: GoszakupkiScan | None = None,
 ) -> list[dict]:
     return fetch_tenders_for_searches(
         build_dynamic_searches(profiles),
         limit=limit,
         verify_ssl=verify_ssl,
         balanced=balanced,
+        scan=scan,
     )
 
 
@@ -325,14 +385,17 @@ def fetch_tender_html(
         verify=verify,
     ) as client:
         if max_page_bytes is None:
-            client.get(BASE_URL).raise_for_status()
-            response = client.get(tender_url)
-            response.raise_for_status()
-            html = response.text
+            _get(client, BASE_URL)
+            html = _get(client, tender_url).text
         else:
+            guard.ensure_available()
             with client.stream("GET", BASE_URL) as warmup:
+                guard.check_response(warmup)
                 warmup.raise_for_status()
+                guard.check_response(warmup, prefix=next(warmup.iter_raw(chunk_size=8192), b""))
+            guard.ensure_available()
             with client.stream("GET", tender_url) as response:
+                guard.check_response(response)
                 response.raise_for_status()
                 if response.headers.get("content-encoding", "identity").lower() != "identity":
                     raise ValueError("Unexpected encoding of procurement page")
@@ -343,6 +406,7 @@ def fetch_tender_html(
                     if len(body) + len(chunk) > max_page_bytes:
                         raise ValueError("Procurement page exceeds the attachment inventory size limit")
                     body.extend(chunk)
+                guard.check_response(response, prefix=bytes(body[:8192]))
                 html = body.decode(response.encoding or "utf-8", errors="replace")
 
     return html
@@ -573,20 +637,7 @@ def fetch_tender_details(
     *,
     verify_ssl: bool | None = None,
 ) -> dict[str, Any]:
-    verify = should_verify_ssl() if verify_ssl is None else verify_ssl
-    headers = build_headers()
-    
-    with httpx.Client(
-        follow_redirects=True,
-        headers=headers,
-        timeout=15,
-        verify=verify,
-    ) as client:
-        client.get(BASE_URL).raise_for_status()
-        response = client.get(tender_url)
-        response.raise_for_status()
-        
-        return parse_tender_details_html(response.text)
+    return parse_tender_details_html(fetch_tender_html(tender_url, verify_ssl=verify_ssl))
 
 
 def parse_tender_result_html(html: str) -> dict[str, Any] | None:
@@ -775,9 +826,8 @@ def fetch_tender_result(
         verify=verify,
     ) as client:
         # Warm up session
-        client.get(BASE_URL).raise_for_status()
-        response = client.get(tender_url)
-        response.raise_for_status()
+        _get(client, BASE_URL)
+        response = _get(client, tender_url)
 
         soup = BeautifulSoup(response.text, "html.parser")
         
@@ -794,8 +844,7 @@ def fetch_tender_result(
             return None
 
         # Fetch protocol page
-        prot_response = client.get(protocol_url)
-        prot_response.raise_for_status()
+        prot_response = _get(client, protocol_url)
 
         parsed = parse_tender_result_html(prot_response.text)
         if parsed:

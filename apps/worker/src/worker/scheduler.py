@@ -16,6 +16,7 @@ from rq.exceptions import DuplicateJobError
 
 from worker.resource_limits import positive_int_env
 from worker.results_progress import results_check_due
+from worker.source_health import deferred_key
 
 
 POLL_INTERVAL_SECONDS = positive_int_env("SCHEDULER_POLL_INTERVAL", 60)
@@ -127,6 +128,8 @@ def run_scheduler(*, redis: Redis | None = None) -> None:
                     if last_run is not None and (now - last_run).total_seconds() < interval:
                         continue
 
+                    if connection.get(deferred_key(profile.id)) in (b"1", "1"):
+                        continue
                     enqueue_scheduled_job(
                         queue,
                         key=f"profile-{profile.id}",

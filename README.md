@@ -37,9 +37,12 @@ docker compose run --rm api belzakupki-list-tenders --limit 20
 docker compose run --rm api belzakupki-list-matches --limit 20
 ```
 
-The Docker setup defaults `GOSZAKUPKI_VERIFY_SSL=false` because
-`goszakupki.by` currently fails certificate verification in Python/httpx.
-Set it to `true` in environments where the certificate chain verifies cleanly.
+The four sources use verified TLS. Goszakupki and IceTrade omit the
+[GlobalSign intermediate](https://secure.globalsign.com/cacert/gsgccr46alphasslca2025.crt)
+from their server chains. The packaged certificate has SHA-256 fingerprint
+`D2AC9DCC7A255029A5F5180D63F1A9ED60E11412A85C148D4B71F6AE1A36695C`
+and expires on 2029-06-23. Verify a replacement against the public root bundle
+before packaging. Check both hostnames from the worker on renewal.
 
 The API is available at <http://localhost:8008/healthz> by default. Tender data
 can be read from <http://localhost:8008/api/tenders?limit=20> and scored matches
@@ -63,8 +66,7 @@ docker compose up -d db redis
 ```
 
 The parser warms up a session on `goszakupki.by` before requesting posted
-tenders. If your local Python certificate store rejects the site certificate,
-set `GOSZAKUPKI_VERIFY_SSL=false` for local development.
+tenders. Run the local Redis service for the shared source cooldowns.
 
 ## Docker troubleshooting
 
