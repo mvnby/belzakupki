@@ -267,3 +267,22 @@ warms source sessions where needed, and enforces a 25 MiB streaming limit. This
 keeps source-specific access in BelZakupki while air-api persists its own
 attachment. `document_id` comes from the detail response and is a stable
 SHA-256 identifier of the document name and source URL.
+
+### Late market matches
+
+The public market expands “сплит-система” into spaced and hyphenated source
+queries and scores both forms as one term, including exclusions. Stored
+profiles and CRM scoring stay unchanged. A new match for a notice that expired
+within 30 days is included in the daily window even when the publication itself
+was last edited earlier. Market profiles are isolated from CRM intake.
+
+When reconciling known missing archived notices, first report the exact source,
+external ID, deadline and existing match IDs in a read-only transaction. Check
+the deployed release, active integration tenant and isolated market profile.
+Run the normal market scorer without a flush and review the proposed matches.
+For an approved recovery, lock and recheck those same records. Insert only
+missing, qualifying market matches through the scorer. Abort on changed scope,
+identity, dates, scores or any other pending writes. Leave CRM matches,
+source records, profiles and documents untouched. Verify the next regular
+sweep and the company's archive, including distinct IDs for original notices
+and their mirrors.

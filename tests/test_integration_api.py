@@ -605,12 +605,14 @@ def test_recovery_window_follows_signed_cursor_and_preserves_audience(integratio
                         updated_at=now - timedelta(days=40) if days == 9 else changed, deadline_at=changed)
         session.add(tender)
         session.flush()
-        session.add(TenderMatch(tender_id=tender.id, profile_id=profile.id, score=20))
+        session.add(TenderMatch(tender_id=tender.id, profile_id=profile.id, score=20,
+                                created_at=now if days in (9, 31) else changed))
     session.commit()
     monkeypatch.setenv("INTEGRATION_MARKET_PROFILE_IDS", str(profile.id))
     monkeypatch.delenv("REDIS_URL", raising=False)
     endpoint = "/api/v1/tender-market/publications"
-    assert client.get(endpoint, headers=headers).json()["items"] == []
+    late, = client.get(endpoint, headers=headers).json()["items"]
+    assert late["external_id"] == "9009" and not late["active"]
     result = client.get(endpoint, params={"history_days": 30, "limit": 1}, headers=headers).json()
     assert result["history_days"] == 30 and len(result["source_health"]) == 4
     assert all(item["state"] == "unknown" for item in result["source_health"])
