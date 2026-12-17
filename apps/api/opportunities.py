@@ -5,7 +5,7 @@ import os
 import re
 from datetime import datetime, timezone
 from typing import Any, Literal
-from urllib.parse import quote, urljoin, urlparse
+from urllib.parse import quote
 
 import httpx
 import jwt
@@ -21,10 +21,13 @@ from apps.api.goszakupki_document_inventory import (
     MAX_DOCUMENT_NAME, MAX_DOCUMENT_URL, MAX_DOCUMENTS, MAX_LOTS, PublicInventory, refresh_inventory,
 )
 from belzakupki_db.integration_scope import isolated_market_profile_ids
-from belzakupki_db.models import SearchProfile, Tender, TenderDocument, TenderMatch, Tenant
+from belzakupki_db.models import SearchProfile, Tender, TenderDocument, TenderMatch, Tenant, TenderSource
 from belzakupki_db.session import get_session
 from worker.sources.canonical import tender_canonical_url
 from worker.source_guard import SourceBlocked, guard_for
+from worker.document_cache import cached_chunks
+from worker.document_transport import DocumentError, download_document, _provider_download_settings, _safe_source_url
+from worker.sources.originals import BASE, GOS, GIAS, document_id as _document_id, original_url, verified_files
 from redis.exceptions import RedisError
 
 router = APIRouter(prefix="/api/v1", tags=["Integration API v1"])
@@ -124,6 +127,7 @@ class TenderDetail(BaseModel):
     objects: list[dict[str, Any]]
     documents: list[TenderDocumentLink]
     document_inventory_complete: bool
+    documents_source_url: str | None = None
 
 
 def integration_tenant(
@@ -245,48 +249,12 @@ def _customer_details(tender: Tender) -> TenderCustomer:
     )
 
 
-def _safe_source_url(value: Any, base_url: str) -> str | None:
-    candidate = _nonempty_text(value)
-    if not candidate:
-        return None
-    try:
-        parsed = urlparse(candidate)
-        base = urlparse(base_url)
-        candidate_port = parsed.port or 443
-        base_port = base.port or 443
-    except ValueError:
-        return None
-    if (
-        parsed.scheme != "https"
-        or base.scheme != "https"
-        or parsed.username is not None
-        or parsed.password is not None
-        or base.username is not None
-        or base.password is not None
-        or not parsed.hostname
-        or not base.hostname
-        or candidate_port != base_port
-    ):
-        return None
-    candidate_host = parsed.hostname.casefold()
-    base_host = base.hostname.casefold()
-    if candidate_host != base_host and not candidate_host.endswith(f".{base_host}"):
-        return None
-    return candidate
-
-
 EXTRACTED_DOCUMENT_TEXT_LIMIT = 120_000
-DOCUMENT_DOWNLOAD_MAX_BYTES = 25 * 1024 * 1024
-DOCUMENT_DOWNLOAD_MAX_REDIRECTS = 3
 _FEED_LOT_LIMIT = 20
 _FEED_LOT_FIELD_LIMITS = {
     "number": 60, "name": 1000, "quantity": 100, "estimated_value": 100,
     "status": 80, "okrb": 40, "delivery_place": 700, "delivery_period": 100,
 }
-
-
-def _document_id(name: str, source_url: str) -> str:
-    return hashlib.sha256(f"{name}\0{source_url}".encode()).hexdigest()
 
 
 def _attachment_links(attachments, base_url: str) -> tuple[dict[str, tuple[str, str]], bool]:
@@ -316,6 +284,19 @@ def _attachment_links(attachments, base_url: str) -> tuple[dict[str, tuple[str, 
     return links, complete
 
 
+def _delegated_files(tender: Tender, session: Session):
+    if tender.source.code != GIAS:
+        return None, []
+    raw = tender.raw_data or {}
+    key = original_url(GIAS, tender.url, tender.external_id, raw)
+    if not key:
+        return None, []
+    if session.scalar(select(TenderSource.is_active).where(TenderSource.code == GOS)) is False:
+        return None, []
+    files = verified_files(key, raw.get("attachments"), raw["raw_data"].get("links"))
+    return (key, files) if files else (None, [])
+
+
 def _document_links(
     tender: Tender, session: Session, *, include_text: bool = True,
 ) -> tuple[list[TenderDocumentLink], bool]:
@@ -327,6 +308,16 @@ def _document_links(
         if live is not None:
             links, complete = _attachment_links(live.attachments, tender.source.base_url)
             complete = complete and live.complete
+    if links and tender.source.code == GOS:
+        key = original_url(GOS, tender.url, tender.external_id, raw)
+        for ident, (_, url) in list(links.items()):
+            # A native detail may also contain links to a related procedure.
+            if re.search(r"/[^/]+/get-file/[0-9]+(?:[?#]|$)", url.removeprefix(BASE)):
+                if not key or url.split("?", 1)[0] != key.replace("/view/", "/get-file/"):
+                    del links[ident]
+                    complete = False
+        if raw.get("original_inventory_complete") is False:
+            complete = False
     extracted_by_name = {}
     if include_text and from_saved_inventory:
         extracted_by_name = {
@@ -395,62 +386,12 @@ def _saved_lots_summary(tender: Tender, raw: dict) -> tuple[list[NativeTenderLot
     return lots, bool(lots) and complete
 
 
-def _provider_download_settings(source_code: str) -> tuple[dict[str, str], bool, str | None]:
-    if source_code == "goszakupki_by":
-        from worker.sources.goszakupki_by import BASE_URL, build_headers, should_verify_ssl
-        return build_headers(), should_verify_ssl(), BASE_URL
-    if source_code == "icetrade_by":
-        from worker.sources.icetrade_by import BASE_URL, build_headers, should_verify_ssl
-        return build_headers(), should_verify_ssl(), BASE_URL
-    if source_code == "butb_by":
-        from worker.sources.butb_by import BASE_URL, USER_AGENT, should_verify_ssl
-        return {"User-Agent": USER_AGENT}, should_verify_ssl(), BASE_URL
-    if source_code == "gias_by":
-        from worker.sources.gias_by import USER_AGENT, should_verify_ssl
-        return {"User-Agent": USER_AGENT}, should_verify_ssl(), None
-    return {"User-Agent": "BelZakupki document proxy"}, True, None
-
-
 def _download_document(source_code: str, source_url: str, source_base_url: str):
-    guard = guard_for(source_code)
-    if guard:
-        guard.ensure_available()
-    headers, verify_ssl, warmup_url = _provider_download_settings(source_code)
-    with httpx.Client(follow_redirects=False, headers=headers, timeout=30, verify=verify_ssl) as client:
-        if warmup_url:
-            warmup = client.get(warmup_url)
-            if guard:
-                guard.check_response(warmup)
-            if warmup.status_code >= 400:
-                warmup.raise_for_status()
-        current_url = source_url
-        for _ in range(DOCUMENT_DOWNLOAD_MAX_REDIRECTS + 1):
-            if guard:
-                guard.ensure_available()
-            with client.stream("GET", current_url) as upstream:
-                if guard:
-                    guard.check_response(upstream)
-                if upstream.is_redirect:
-                    location = upstream.headers.get("location")
-                    next_url = _safe_source_url(urljoin(current_url, location or ""), source_base_url)
-                    if not next_url:
-                        raise HTTPException(502, "Source document redirect is unavailable")
-                    current_url = next_url
-                    continue
-                upstream.raise_for_status()
-                content_length = upstream.headers.get("content-length")
-                if content_length and int(content_length) > DOCUMENT_DOWNLOAD_MAX_BYTES:
-                    raise HTTPException(413, "Source document exceeds the download limit")
-                total = 0
-                for chunk in upstream.iter_bytes(chunk_size=64 * 1024):
-                    if guard and not total:
-                        guard.check_response(upstream, prefix=chunk)
-                    total += len(chunk)
-                    if total > DOCUMENT_DOWNLOAD_MAX_BYTES:
-                        raise HTTPException(413, "Source document exceeds the download limit")
-                    yield chunk
-                return
-        raise HTTPException(502, "Source document redirected too many times")
+    try:
+        yield from download_document(source_code, source_url, source_base_url,
+                                     settings=_provider_download_settings(source_code))
+    except DocumentError as exc:
+        raise HTTPException(exc.status, str(exc)) from exc
 
 
 def _scoped_tender(
@@ -504,6 +445,14 @@ def tender_detail(
 def _tender_detail_response(tender: Tender, session: Session, *, include_customer: bool = True) -> TenderDetail:
     raw = tender.raw_data or {}
     documents, document_inventory_complete = _document_links(tender, session, include_text=include_customer)
+    origin = None
+    if not documents:
+        origin, files = _delegated_files(tender, session)
+        if origin:
+            links, _ = _attachment_links(files, BASE)
+            documents = [TenderDocumentLink(id=key, name=name, source_url=url)
+                         for key, (name, url) in links.items()]
+            document_inventory_complete = bool(raw.get("original_inventory_complete")) and len(links) == len(files)
     lots, lot_inventory_complete = _tender_lots(tender)
     return TenderDetail(
         source=tender.source.code,
@@ -523,7 +472,7 @@ def _tender_detail_response(tender: Tender, session: Session, *, include_custome
         payment_terms=_mapping_value(raw, "payment_terms"),
         lots=lots, lot_inventory_complete=lot_inventory_complete,
         objects=raw.get("objects") if include_customer and isinstance(raw.get("objects"), list) else lots,
-        documents=documents,
+        documents=documents, documents_source_url=origin,
         document_inventory_complete=document_inventory_complete,
     )
 
@@ -546,6 +495,17 @@ def tender_document(
 
 def _tender_document_response(tender: Tender, document_id: str, session: Session) -> StreamingResponse:
     documents, _ = _document_links(tender, session, include_text=False)
+    source, base = tender.source.code, tender.source.base_url
+    key = None
+    if not documents:
+        key, files = _delegated_files(tender, session)
+        if key:
+            source, base = GOS, BASE
+            links, _ = _attachment_links(files, base)
+            documents = [TenderDocumentLink(id=ident, name=name, source_url=url)
+                         for ident, (name, url) in links.items()]
+    elif source == GOS and getattr(tender, "url", None):
+        key = original_url(GOS, tender.url, tender.external_id, tender.raw_data or {})
     document = next((item for item in documents if item.id == document_id), None)
     if document is None:
         raise HTTPException(404, "Tender document is unavailable in this integration scope")
@@ -553,7 +513,9 @@ def _tender_document_response(tender: Tender, document_id: str, session: Session
     disposition = f'filename="{safe_name}"' if safe_name.isascii() else f"filename*=UTF-8''{quote(safe_name, safe='')}"
     # Check before response headers are sent so a challenge never becomes
     # a successful document download. At most one bounded chunk is buffered.
-    stream = _download_document(tender.source.code, document.source_url, tender.source.base_url)
+    stream = cached_chunks(key, document_id) if key else None
+    if stream is None:
+        stream = _download_document(source, document.source_url, base)
     try:
         first = next(stream, b"")
     except (SourceBlocked, RedisError):

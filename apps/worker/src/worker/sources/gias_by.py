@@ -1,12 +1,15 @@
 from __future__ import annotations
 
+import re
 from collections.abc import Iterable
+from time import monotonic
 from typing import Any
 from datetime import datetime, timezone
 from loguru import logger
 import httpx
 
 from worker.sources.base import select_search_results
+from worker.sources.goszakupki_scan import FEED_SCAN_LIMIT, PAGE_SIZE, OffsetScan
 
 BASE_URL = "https://gias.by"
 SEARCH_API_URL = f"{BASE_URL}/search/api/v1/search/purchases"
@@ -56,8 +59,11 @@ def extract_region_fallback(item: dict) -> str | None:
 
 def map_gias_tender(item: dict, detail: dict | None = None) -> dict:
     """Maps the raw JSON items from GIAS search/detail to canonical procurement data format."""
-    d = detail or item
-    purchase_gias_id = d.get("purchaseGiasId") or item.get("purchaseGiasId")
+    purchase_gias_id = item.get("purchaseGiasId")
+    detail_complete = bool(
+        detail and purchase_gias_id and str(detail.get("purchaseGiasId")) == str(purchase_gias_id)
+    )
+    d = detail if detail_complete else item
     external_id = str(purchase_gias_id)
     
     title = d.get("title") or item.get("title")
@@ -189,11 +195,8 @@ def map_gias_tender(item: dict, detail: dict | None = None) -> dict:
         "delivery_terms": delivery_terms,
         "payment_terms": payment_terms,
         "lots": lots,
-        "lot_inventory_complete": bool(
-            detail and lots and len(lots) == len(raw_lots)
-            and detail.get("purchaseGiasId")
-            and str(detail["purchaseGiasId"]) == str(item.get("purchaseGiasId"))
-        ),
+        "gias_detail_complete": detail_complete,
+        "lot_inventory_complete": bool(detail_complete and lots and len(lots) == len(raw_lots)),
         "raw_data": d
     }
 
@@ -203,65 +206,121 @@ def _delivery_place(lot: dict) -> str:
     return value.strip() if isinstance(value, str) else ""
 
 
-def _search_page(client: httpx.Client, page_size: int, *, title: str | None = None) -> list[dict]:
-    payload = {"page": 0, "pageSize": page_size, "sortField": "dtCreate", "sortOrder": "DESC"}
+class GiasScan(OffsetScan):
+    """The scheduled global list has its own cursor, independent of profile searches."""
+
+    def __init__(self, redis):
+        super().__init__(redis, key="belzakupki:gias:scan:v1:feed", label="GIAS")
+
+
+def _search_page(
+    client: httpx.Client, page_size: int, *, title: str | None = None, page: int = 0,
+) -> tuple[list[dict], bool]:
+    payload = {"page": page, "pageSize": page_size, "sortField": "dtCreate", "sortOrder": "DESC"}
     if title:
         payload["title"] = title
     response = client.post(SEARCH_API_URL, json=payload)
     response.raise_for_status()
-    items = response.json()["content"]
-    if items is not None and not isinstance(items, list):
+    data = response.json()
+    items = data["content"]
+    if items is None and title:
+        return [], False
+    if not isinstance(items, list) or data.get("number", page) != page:
         raise ValueError("Invalid GIAS search results")
-    return items or []
+    if isinstance(data.get("last"), bool):
+        more = not data["last"]
+    elif isinstance(data.get("totalPages"), int):
+        more = page + 1 < data["totalPages"]
+    elif isinstance(data.get("totalElements"), int):
+        more = (page + 1) * page_size < data["totalElements"]
+    else:
+        more = len(items) == page_size
+    return items, more
 
 
-def _read_detail(client: httpx.Client, item: dict) -> dict:
-    purchase_id = item["purchaseGiasId"]
-    try:
-        response = client.get(f"{DETAIL_API_URL}/{purchase_id}")
-        response.raise_for_status()
-        detail = response.json()
-        if not isinstance(detail, dict) or str(detail.get("purchaseGiasId")) != str(purchase_id):
-            raise ValueError("GIAS detail does not identify the requested purchase")
-    except Exception as exc:
-        logger.warning(f"Failed to fetch details for tender {purchase_id}: {exc}. Using search item fallback.")
-        detail = None
+def _scan_page(client: httpx.Client, page: int) -> tuple[list[dict], bool]:
+    # The shared scan uses one-based offsets, the GIAS API starts at zero.
+    items, more = _search_page(client, PAGE_SIZE, page=page - 1)
+    if more and len(items) != PAGE_SIZE:
+        raise ValueError("Incomplete GIAS page")
+    rows = []
+    for item in items:
+        if not isinstance(item, dict) or not item.get("purchaseGiasId"):
+            raise ValueError("GIAS search row has no purchase ID")
+        rows.append({"external_id": str(item["purchaseGiasId"]), "item": item})
+    return rows, more
+
+
+def _request_detail(client: httpx.Client, item: dict) -> dict:
+    purchase_id = str(item["purchaseGiasId"])
+    if not re.fullmatch(r"[a-zA-Z0-9-]{1,128}", purchase_id):
+        raise ValueError("Invalid GIAS purchase ID")
+    response = client.get(f"{DETAIL_API_URL}/{purchase_id}")
+    response.raise_for_status()
+    detail = response.json()
+    if not isinstance(detail, dict) or str(detail.get("purchaseGiasId")) != purchase_id:
+        raise ValueError("GIAS detail does not identify the requested purchase")
     return map_gias_tender(item, detail)
+
+
+def fetch_detail(external_id: str) -> dict:
+    """Refresh one saved identity. Never substitute a search row on failure."""
+    if not isinstance(external_id, str) or not re.fullmatch(
+        r"[0-9]{1,128}|[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}", external_id, re.I,
+    ):
+        raise ValueError("Invalid GIAS purchase ID")
+    with httpx.Client(follow_redirects=False, headers=_HEADERS, timeout=6, verify=should_verify_ssl()) as client:
+        return _request_detail(client, {"purchaseGiasId": external_id})
+
+
+_detail_paused_until = 0.0
+
+
+def detail_paused():
+    # The global ingest and recovery run in the same RQ work horse.
+    return monotonic() < _detail_paused_until
+
+
+def _read_details(client: httpx.Client, items: Iterable[dict]) -> list[dict]:
+    # Use one connection pool and serial GETs. When the detail endpoint is
+    # unavailable, retain the listings for a later targeted detail refresh.
+    global _detail_paused_until
+    results = []
+    failures = 0
+    for item in items:
+        if failures < 3:
+            try:
+                results.append(_request_detail(client, item))
+                failures = 0
+                continue
+            except (httpx.HTTPError, ValueError, TypeError, KeyError) as exc:
+                failures += 1
+                if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code in {403, 429}:
+                    failures = 3
+                    _detail_paused_until = monotonic() + 3600
+                logger.warning("GIAS detail unavailable: {}; using search fallback", type(exc).__name__)
+        results.append(map_gias_tender(item))
+    return results
 
 
 def fetch_tenders(
     limit: int | None = None,
     *,
     verify_ssl: bool | None = None,
+    scan: GiasScan | None = None,
 ) -> list[dict]:
-    """Fetches list of tenders from GIAS live API."""
+    """Collect whole pages for the scheduler, retaining the single-page CLI contract."""
     verify = should_verify_ssl() if verify_ssl is None else verify_ssl
-    page_size = limit if limit is not None and limit > 0 else 50
-    
-    logger.info(f"Fetching GIAS tenders from {SEARCH_API_URL}...")
-    
-    tenders: list[dict] = []
-    try:
-        with httpx.Client(
-            follow_redirects=True,
-            headers=_HEADERS,
-            timeout=30.0,
-            verify=verify,
-        ) as client:
-            items = _search_page(client, page_size)
-            
-            if limit is not None:
-                items = items[:limit]
-                
-            logger.info(f"Found {len(items)} items in search. Fetching details...")
-            
-            tenders = [_read_detail(client, item) for item in items if item.get("purchaseGiasId")]
-                
-    except Exception as e:
-        logger.error(f"Error fetching tenders from GIAS: {e}")
-        raise
-        
-    return tenders
+    with httpx.Client(follow_redirects=False, headers=_HEADERS, timeout=6, verify=verify) as client:
+        if scan is not None:
+            rows = scan.collect(
+                [None], lambda _, page: _scan_page(client, page),
+                limit=FEED_SCAN_LIMIT if limit is None else limit, balanced=False,
+            )
+            return _read_details(client, (row["item"] for row in rows))
+        page_size = limit if limit is not None and limit > 0 else 50
+        items, _ = _search_page(client, page_size)
+        return _read_details(client, (item for item in items[:limit] if item.get("purchaseGiasId")))
 
 
 def fetch_market_tenders(
@@ -281,11 +340,11 @@ def fetch_market_tenders(
     with httpx.Client(follow_redirects=True, headers=_HEADERS, timeout=30, verify=verify) as client:
         pages = (
             [{"external_id": str(item["purchaseGiasId"]), "item": item}
-             for item in _search_page(client, limit, title=title) if item.get("purchaseGiasId")]
+             for item in _search_page(client, limit, title=title)[0] if item.get("purchaseGiasId")]
             for title in titles
         )
         selected = select_search_results(pages, limit, balanced=True)
-        return [_read_detail(client, row["item"]) for row in selected]
+        return _read_details(client, (row["item"] for row in selected))
 
 
 def fetch_tenders_for_profiles(

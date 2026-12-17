@@ -12,13 +12,14 @@ from sqlalchemy.orm import Session, joinedload
 
 from apps.api.auth import signing_secret
 from apps.api.opportunities import (
-    NativeTenderLot, TenderDetail, _document_links, _safe_source_url, _saved_lots_summary, _scoped_tender,
+    NativeTenderLot, TenderDetail, _delegated_files, _document_links, _safe_source_url, _saved_lots_summary, _scoped_tender,
     _tender_detail_response, _tender_document_response, cursor_claims, integration_tenant, utc,
 )
 from belzakupki_db.integration_scope import market_profile_ids
 from belzakupki_db.models import SearchProfile, Tender, TenderMatch, TenderSource
 from belzakupki_db.session import get_session
 from worker.sources.canonical import tender_canonical_url
+from worker.sources.originals import original_url
 from worker.source_health import market_health
 
 router = APIRouter(prefix="/api/v1/tender-market", tags=["Tender Market"])
@@ -161,7 +162,7 @@ def _market_tender(source_code: str, external_id: str, tenant_id: int, session: 
 
 
 def _goszakupki_mirror(tender: Tender, session: Session) -> Tender | None:
-    url = tender_canonical_url("gias_by", tender.url, tender.raw_data or {})
+    url = original_url("gias_by", tender.url, tender.external_id, tender.raw_data or {})
     if url is None or not url.startswith("https://goszakupki.by/"):
         return None
     external_id = url.rsplit("/", 1)[-1]
@@ -186,7 +187,8 @@ def detail(
     """Read native lot conditions and original links within the market profile scope."""
     tender = _market_tender(source_code, external_id, tenant_id, session)
     data = _tender_detail_response(tender, session, include_customer=False)
-    result = MarketTenderDetail(**data.model_dump(), documents_source_url=tender.url)
+    result = MarketTenderDetail(**data.model_dump())
+    result.documents_source_url = result.documents_source_url or tender.url
     if source_code == "gias_by" and not result.documents:
         mirror = _goszakupki_mirror(tender, session)
         if mirror is not None:
@@ -202,6 +204,7 @@ def original(
 ) -> StreamingResponse:
     """Read one original referenced by an authorized market publication."""
     tender = _market_tender(source_code, external_id, tenant_id, session)
-    if source_code == "gias_by" and not _document_links(tender, session, include_text=False)[0]:
+    if (source_code == "gias_by" and not _document_links(tender, session, include_text=False)[0]
+            and not _delegated_files(tender, session)[0]):
         tender = _goszakupki_mirror(tender, session) or tender
     return _tender_document_response(tender, document_id, session)

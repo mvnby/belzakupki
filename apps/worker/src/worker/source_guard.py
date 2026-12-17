@@ -88,8 +88,8 @@ class SourceGuard:
 
     def check_response(self, response: httpx.Response, *, prefix: bytes | None = None) -> None:
         """Check HTML and streamed downloads without reading an unbounded body."""
-        if response.status_code == 403:
-            reason = "HTTP 403"
+        if response.status_code in {403, 429}:
+            reason = f"HTTP {response.status_code}"
         elif response.status_code == 200:
             if prefix is None:
                 if not response.is_stream_consumed:

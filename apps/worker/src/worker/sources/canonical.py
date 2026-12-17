@@ -8,7 +8,7 @@ from urllib.parse import parse_qs, urlsplit
 from loguru import logger
 
 
-GOSZAKUPKI_KINDS = "marketing|etrade|request|single-source|single-source-reference|limited"
+GOSZAKUPKI_KINDS = "marketing|etrade|request|single-source|single-source-reference|limited|auction|other|two-stage-first|two-stage-second"
 
 
 def normalize_procurement_url(value: Any) -> str | None:
@@ -66,6 +66,12 @@ def tender_canonical_url(source: str, url: str, raw: dict[str, Any]) -> str | No
     present, reference = explicit_reference(source, raw)
     if present:
         # A persisted value and a fresh structured reference must agree.
+        # Legacy GIAS rows stored null for then-unsupported exact auction routes.
+        # Only trust newly understood routes when there is no contradictory history.
+        if (source == "gias_by" and raw.get("canonical_url") is None and reference
+                and re.fullmatch(r"https://goszakupki\.by/(auction|other|two-stage-first|two-stage-second)/view/[1-9][0-9]*", reference)
+                and not raw.get("canonical_reference_verified")):
+            return reference
         if "canonical_url" in raw and normalize_procurement_url(raw["canonical_url"]) != reference:
             return None
         return reference

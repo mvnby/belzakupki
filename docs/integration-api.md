@@ -87,7 +87,7 @@ for scoped details and documents; a canonical reference never grants access.
 No title, customer, amount or document similarity establishes identity.
 
 Supported canonical URLs use HTTPS without a `www` alias: Goszakupki
-`/{marketing,etrade,request,single-source,single-source-reference,limited}/view/<positive-id>`,
+`/{marketing,etrade,request,single-source,single-source-reference,limited,auction,other,two-stage-first,two-stage-second}/view/<positive-id>`,
 IceTrade `/tenders/all/view/<positive-id>`, and BUTB
 `https://zakupki.butb.by/auctions/viewinvitation.html?auction=<identifier>`.
 The Goszakupki procedure kind and ID are both identity; BUTB's `auction` query
@@ -286,3 +286,22 @@ identity, dates, scores or any other pending writes. Leave CRM matches,
 source records, profiles and documents untouched. Verify the next regular
 sweep and the company's archive, including distinct IDs for original notices
 and their mirrors.
+
+### GIAS recovery and public originals
+
+The global GIAS feed scans up to six 20-row pages with a separate Redis
+checkpoint after commit. Targeted searches retain their profile limits.
+A failed detail lookup keeps the last verified inventory for the same
+procedure. The worker retries incomplete matched records from the past
+30 days and open tenders. Only the exact procedure kind and ID can join
+public data across sources. Customer fields also require matching taxpayer
+numbers. Recovery never creates a match or updates an order.
+
+When there are no native GIAS attachments, both authorized detail routes
+can return an optional `documents_source_url` with the exact original
+Goszakupki procedure. Links are limited to that procedure's public
+`get-file` endpoint. A GIAS list alone does not establish a complete native
+inventory. Delegated files carry no extracted text from other records.
+The API validates membership and scope again before opening a cached file
+or streaming it from the original host. A missing file during a pause
+returns 503. A cache entry by itself never grants access.

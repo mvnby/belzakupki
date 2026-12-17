@@ -9,7 +9,8 @@ from rq import get_current_job
 
 from worker.source_guard import SourceBlocked
 from worker.source_health import deferred_key, record_search
-from worker.sources.goszakupki_scan import GOSZAKUPKI_PROFILE_LIMIT, GOSZAKUPKI_SCAN_LIMIT, GoszakupkiScan
+from worker.sources.gias_by import GiasScan
+from worker.sources.goszakupki_scan import FEED_SCAN_LIMIT, GOSZAKUPKI_PROFILE_LIMIT, GOSZAKUPKI_SCAN_LIMIT, GoszakupkiScan
 
 from belzakupki_db.session import SessionLocal
 from belzakupki_db.models import SearchProfile
@@ -84,6 +85,10 @@ def _ingest_sources(session, *, profiles, market_only: bool = False) -> tuple[li
         if source_code == "goszakupki_by":
             limit = GOSZAKUPKI_SCAN_LIMIT if profiles is None else GOSZAKUPKI_PROFILE_LIMIT
             scan = GoszakupkiScan(redis, profiles, market_only=market_only)
+            options["scan"] = scan
+        elif source_code == "gias_by" and profiles is None:
+            limit = FEED_SCAN_LIMIT
+            scan = GiasScan(redis)
             options["scan"] = scan
         try:
             ingest(session, profiles=profiles, limit=limit, commit=False, **options)
@@ -302,8 +307,17 @@ def run_ingest_task_job(tenant_id: int | None = None) -> None:
             logger.info(f"RQ Worker: Dispatching notifications (tenant_id context: {tenant_id})")
             _run_stage(session, failures, "notify",
                        partial(dispatch_notifications, session, tenant_id=tenant_id, drain=True))
+            # A recovery outage must never replay successful notifications.
+            if tenant_id is None:
+                from worker.recovery import recover
+
+                try:
+                    recover(session, r)
+                except Exception:
+                    session.rollback()
+                    logger.exception("Public evidence recovery deferred to next feed")
             _raise_stage_failures(failures)
-            
+
         logger.info(f"RQ Worker: Ingest task for tenant_id={tenant_id} completed successfully")
     except Exception as e:
         logger.exception(f"RQ Worker: Error during ingest task for tenant={tenant_id}: {e}")

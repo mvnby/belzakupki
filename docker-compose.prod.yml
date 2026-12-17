@@ -15,7 +15,10 @@ services:
     pids_limit: 128
     logging: *bounded-logging
     command: uvicorn apps.api.main:app --host 0.0.0.0 --port 8000
+    volumes:
+      - document_cache:/var/cache/belzakupki/documents:ro
     environment:
+      DOCUMENT_CACHE_DIR: /var/cache/belzakupki/documents
       APP_ENV: production
       LOG_LEVEL: info
       API_SECRET_KEY: "${API_SECRET_KEY:?Set a strong API_SECRET_KEY}"
@@ -57,7 +60,10 @@ services:
     stop_grace_period: 30s
     logging: *bounded-logging
     command: python apps/worker/main.py
+    volumes:
+      - document_cache:/var/cache/belzakupki/documents:rw
     environment:
+      DOCUMENT_CACHE_DIR: /var/cache/belzakupki/documents
       APP_ENV: production
       LOG_LEVEL: info
       DATABASE_URL: postgresql+psycopg://belzakupki:belzakupki@db:5432/belzakupki
@@ -202,6 +208,7 @@ services:
       - api
 
 volumes:
+  document_cache:
   redis_data:
     external: true
     name: "${REDIS_DATA_VOLUME:-belzakupki_redis_data}"
