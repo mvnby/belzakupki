@@ -19,6 +19,7 @@ from belzakupki_db.models import SearchProfile, Tender, TenderMatch, TenderSourc
 from belzakupki_db.enums import MatchStatus
 from belzakupki_db.integration_scope import isolated_market_profile_ids
 from worker.scoring import score_text
+from worker.market_terms import market_keywords, market_search_profiles, market_text
 from worker.source_guard import SourceBlocked, guard_for
 from worker.resource_limits import positive_int_env
 from worker.sources.base import parse_deadline_string
@@ -257,6 +258,7 @@ def score_tender(session: Session, tender: Tender, *, profiles: list[SearchProfi
         text = " ".join([text, *lot_names])
 
     tender_region = extract_tender_region(tender)
+    market_ids = isolated_market_profile_ids()
 
     for profile in profiles:
         # Если в профиле заданы регионы, проверяем совпадение
@@ -264,7 +266,14 @@ def score_tender(session: Session, tender: Tender, *, profiles: list[SearchProfi
             if not tender_region or tender_region not in profile.regions:
                 continue
 
-        result = score_text(text, profile.keywords, profile.negative_keywords)
+        if profile.id in market_ids:
+            result = score_text(
+                market_text(text),
+                market_keywords(profile.keywords),
+                market_keywords(profile.negative_keywords),
+            )
+        else:
+            result = score_text(text, profile.keywords, profile.negative_keywords)
 
         min_score = profile.min_score or 0.0
         if result.score <= 0 or result.score < min_score:
@@ -369,7 +378,8 @@ def ingest_goszakupki_tenders(
     scan_options = {"scan": scan} if scan is not None else {}
     if profiles is not None:
         from worker.sources.goszakupki_by import fetch_dynamic_tenders
-        items = fetch_dynamic_tenders(profiles, limit=limit, balanced=market_only, **scan_options)
+        searches = market_search_profiles(profiles) if market_only else profiles
+        items = fetch_dynamic_tenders(searches, limit=limit, balanced=market_only, **scan_options)
     elif search_preset == "hvac-vitebsk":
         items = fetch_hvac_vitebsk_tenders(limit=limit)
     elif search_preset is None:
@@ -444,7 +454,8 @@ def ingest_icetrade_tenders(
     )
 
     if profiles is not None:
-        items = fetch_icetrade_dynamic(profiles, limit=limit, balanced=market_only)
+        searches = market_search_profiles(profiles) if market_only else profiles
+        items = fetch_icetrade_dynamic(searches, limit=limit, balanced=market_only)
     elif search_preset == "hvac-vitebsk":
         items = fetch_icetrade_hvac(limit=limit)
     elif search_preset is None:
@@ -507,7 +518,7 @@ def ingest_butb_tenders(
     )
 
     if market_only and profiles is not None:
-        items = fetch_butb_market(profiles, limit=limit)
+        items = fetch_butb_market(market_search_profiles(profiles), limit=limit)
     elif profiles is not None:
         items = fetch_butb_dynamic(profiles, limit=limit)
     else:
@@ -568,7 +579,7 @@ def ingest_gias_tenders(
     )
 
     if market_only and profiles is not None:
-        items = fetch_gias_market(profiles, limit=limit)
+        items = fetch_gias_market(market_search_profiles(profiles), limit=limit)
     elif profiles is not None:
         items = fetch_gias_dynamic(profiles, limit=limit)
     else:

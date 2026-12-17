@@ -84,3 +84,42 @@ def test_market_collection_uses_native_lot_evidence_and_reuses_an_unchanged_inve
     assert all(call.kwargs["balanced"] for call in source.call_args_list)
     hydrate.assert_called_once_with(listing["url"])
     paid.assert_not_called()
+
+
+def test_equivalent_split_system_spellings_are_market_only(monkeypatch):
+    from worker.market_terms import market_search_profiles
+
+    engine = create_engine("sqlite://")
+    Base.metadata.create_all(engine)
+    with Session(engine) as session:
+        market = SearchProfile(name="Market", keywords=["сплит-система"], is_active=True)
+        crm = SearchProfile(name="CRM", keywords=["сплит-система"], is_active=True)
+        session.add_all([crm, market])
+        session.flush()
+        monkeypatch.setenv("INTEGRATION_PROFILE_IDS", str(crm.id))
+        monkeypatch.setenv("INTEGRATION_MARKET_PROFILE_IDS", str(market.id))
+        source = ingest.get_or_create_source(session, ingest.SOURCE_CODE, ingest.SOURCE_NAME, ingest.BASE_URL)
+        tender = Tender(source=source, external_id="77", title="СПЛИТ СИСТЕМА С УСТАНОВКОЙ",
+                        url="https://goszakupki.by/request/view/77", status="closed")
+        session.add(tender)
+        session.flush()
+        assert ingest.score_tender(session, tender, profiles=[crm]) == 0
+        assert ingest.score_tender(session, tender) == 1
+        assert ingest.score_tender(session, tender, profiles=[market]) == 1
+        match, = session.scalars(select(TenderMatch)).all()
+        assert match.profile_id == market.id and match.score == 20
+        searches = list(market_search_profiles([market]))
+        for source in (goszakupki_by, icetrade_by):
+            terms = [entry.text for entry in source.build_dynamic_searches(searches)]
+            assert terms == ["сплит-система", "сплит система"]
+        assert market.keywords == crm.keywords == ["сплит-система"]
+        market.keywords = ["СПЛИТ-СИСТЕМА", "сплит система", "сплит-системы"]
+        tender.title = "СПЛИТ-СИСТЕМА С УСТАНОВКОЙ"
+        assert ingest.score_tender(session, tender, profiles=[market]) == 1
+        assert match.score == 20
+        tender.title = "Мультисплит-система"
+        assert ingest.score_tender(session, tender, profiles=[market]) == 1
+        assert match.score == 20
+        market.negative_keywords = ["сплит система"]
+        assert ingest.score_tender(session, tender, profiles=[market]) == 0
+    engine.dispose()

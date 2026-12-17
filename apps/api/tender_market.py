@@ -107,10 +107,13 @@ def publications(
     )
     active = and_(TenderSource.is_active.is_(True), open_state, fresh).label("market_active")
     cutoff = now - timedelta(days=history_days)
-    recent = Tender.updated_at >= cutoff
+    # A match can appear long after the publisher's last edit. Include it
+    # in the regular sweep for one day if the deadline belongs to the archive.
+    in_archive = Tender.deadline_at.between(now - timedelta(days=30), now)
+    recent = or_(Tender.updated_at >= cutoff, and_(TenderMatch.created_at >= cutoff, in_archive))
     if history_days == 30:
         # A long-lived invitation can expire without a new edit.
-        recent = or_(recent, Tender.deadline_at.between(cutoff, now))
+        recent = or_(recent, in_archive)
     rows = list(session.execute(
         select(TenderMatch, active).join(TenderMatch.profile).join(TenderMatch.tender).join(Tender.source)
         .where(SearchProfile.tenant_id == tenant_id, SearchProfile.is_active.is_(True),
