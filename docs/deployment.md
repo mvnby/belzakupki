@@ -187,3 +187,30 @@ Keep failures isolated by source and monitor fresh successful collection for
 each source independently. GIAS is an available fallback, with no guarantee
 that it covers every IceTrade procurement. Exact original/mirror references
 are described in the [integration API contract](integration-api.md#get-apiv1opportunities).
+
+## Source interruptions
+
+Goszakupki and IceTrade share the Redis service and use independent keys.
+A denial or a verification page sets a one-hour cooldown. After expiry only
+a global search can obtain a single probe. A validated listing reopens that
+source. Check the TTL of `belzakupki:<source_code>:cooldown` and presence of
+`belzakupki:<source_code>:probe-required`. A missing cooldown with a pending
+probe is normal until the next global job. Never clear the keys to retry.
+The scheduler defers an otherwise successful profile for its usual interval
+without stamping a complete run. The two unaffected sources continue.
+
+1. Keep the existing worker in Belarus. Check authenticated market health and
+   the actual GIAS and BUTB results, plus the time of the last completed
+   Kitlane sweep. A mirror only supplies records published there.
+2. If the denial persists, request an approved API, export, or explicit
+   permission for the collector and its rate limits from the operator.
+   Record the request ID, URL and time without sharing cookies or keys.
+3. If permitted by the operator, a dedicated machine in Vitebsk can run one
+   source adapter and submit validated pages over authenticated transport.
+   Keep the same single scheduler and cooldowns. Test duplicate replay and
+   worker failure before switching ownership. No home VPN or additional worker
+   is required for this release.
+
+For Goszakupki look for a coverage warning if the previous page markers
+disappeared or the scan reached 60 pages. The bounded scan cannot guarantee
+recovery of notices removed from the registry.

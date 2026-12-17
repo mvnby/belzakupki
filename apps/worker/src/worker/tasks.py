@@ -5,6 +5,11 @@ import time
 from functools import partial
 from loguru import logger
 from redis import Redis
+from rq import get_current_job
+
+from worker.source_guard import SourceBlocked
+from worker.source_health import deferred_key, record_search
+from worker.sources.goszakupki_scan import GOSZAKUPKI_PROFILE_LIMIT, GOSZAKUPKI_SCAN_LIMIT, GoszakupkiScan
 
 from belzakupki_db.session import SessionLocal
 from belzakupki_db.models import SearchProfile
@@ -58,18 +63,50 @@ def _raise_stage_failures(failures: list[str]) -> None:
         raise PipelineIncompleteError("Pipeline incomplete; failed stages: " + "; ".join(failures))
 
 
-def _ingest_sources(session, *, profiles, market_only: bool = False) -> list[str]:
+def _ingest_sources(session, *, profiles, market_only: bool = False) -> tuple[list[str], bool]:
     failures: list[str] = []
-    options = {"market_only": True} if market_only else {}
+    deferred = False
+    profile_id = profiles[0].id if profiles else None
+    redis = get_redis()
+    job = get_current_job()
+    completed = job.meta.get("completed_sources", []) if job else []
     for source_code, ingest in (
         ("goszakupki_by", ingest_goszakupki_tenders),
         ("icetrade_by", ingest_icetrade_tenders),
         ("butb_by", ingest_butb_tenders),
         ("gias_by", ingest_gias_tenders),
     ):
-        _run_stage(session, failures, f"ingest:{source_code}",
-                   partial(ingest, session, profiles=profiles, limit=20, commit=False, **options))
-    return failures
+        if source_code in completed:
+            continue
+        options = {"market_only": True} if market_only else {}
+        limit = 20
+        scan = None
+        if source_code == "goszakupki_by":
+            limit = GOSZAKUPKI_SCAN_LIMIT if profiles is None else GOSZAKUPKI_PROFILE_LIMIT
+            scan = GoszakupkiScan(redis, profiles, market_only=market_only)
+            options["scan"] = scan
+        try:
+            ingest(session, profiles=profiles, limit=limit, commit=False, **options)
+            session.commit()
+            if scan is not None:
+                scan.save()
+        except SourceBlocked:
+            session.rollback()
+            deferred = True
+            record_search(redis, source_code, profile_id, "blocked")
+            logger.warning("RQ Worker: {} paused, continuing other sources", source_code)
+        except Exception as exc:
+            session.rollback()
+            failures.append(f"ingest:{source_code}: {exc}")
+            record_search(redis, source_code, profile_id, "failed")
+            logger.exception("RQ Worker: stage ingest:{} failed; continuing independent work", source_code)
+        else:
+            record_search(redis, source_code, profile_id, "ok")
+            if job:
+                completed.append(source_code)
+                job.meta["completed_sources"] = completed
+                job.save_meta()
+    return failures, deferred
 
 
 def _drain_ai_analysis(session, source_code: str) -> int:
@@ -172,7 +209,7 @@ def run_profile_task_job(profile_id: int) -> None:
         logger.info("RQ Worker: running profile {}", profile_id)
         market_only = profile_id in isolated_market_profile_ids()
         ingestion_options = {"market_only": True} if market_only else {}
-        failures = _ingest_sources(session, profiles=[profile], **ingestion_options)
+        failures, deferred = _ingest_sources(session, profiles=[profile], **ingestion_options)
         if not market_only:
             _run_stage(session, failures, "ai", partial(_drain_all_ai_analysis, session))
             _run_stage(session, failures, "notify", partial(dispatch_notifications, session, drain=True))
@@ -183,6 +220,13 @@ def run_profile_task_job(profile_id: int) -> None:
         profile = session.get(SearchProfile, profile_id)
         if profile is None:
             raise RuntimeError(f"profile {profile_id} disappeared during its pipeline")
+        if deferred:
+            from worker.scheduler import _parse_interval_seconds
+
+            interval = _parse_interval_seconds(profile.schedule_interval or "")
+            if interval and interval > 0:
+                get_redis().set(deferred_key(profile_id), "1", ex=interval)
+            return
         profile.last_run_at = datetime.now(timezone.utc)
         session.add(profile)
         session.commit()
@@ -244,7 +288,7 @@ def run_ingest_task_job(tenant_id: int | None = None) -> None:
             logger.info(f"RQ Worker: Found {active_profiles_count} active profiles in the system. Starting feed crawl...")
             
             # 1. Centralized Ingest (Feed mode, profiles=None)
-            failures = _ingest_sources(session, profiles=None)
+            failures, _ = _ingest_sources(session, profiles=None)
             
             # 2. Local profile routing
             logger.info("RQ Worker: Running local profile routing")

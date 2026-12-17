@@ -24,6 +24,8 @@ from belzakupki_db.integration_scope import isolated_market_profile_ids
 from belzakupki_db.models import SearchProfile, Tender, TenderDocument, TenderMatch, Tenant
 from belzakupki_db.session import get_session
 from worker.sources.canonical import tender_canonical_url
+from worker.source_guard import SourceBlocked, guard_for
+from redis.exceptions import RedisError
 
 router = APIRouter(prefix="/api/v1", tags=["Integration API v1"])
 security = HTTPBearer(auto_error=False)
@@ -155,13 +157,17 @@ def integration_profile_ids() -> list[int]:
 
 
 def cursor_after(cursor: str | None, tenant_id: int, *, audience: str = "opportunities-v1") -> int:
+    return cursor_claims(cursor, tenant_id, audience=audience)["after_id"]
+
+
+def cursor_claims(cursor: str | None, tenant_id: int, *, audience: str) -> dict:
     if not cursor:
-        return 0
+        return {"after_id": 0}
     try:
         data = jwt.decode(cursor, signing_secret(), algorithms=["HS256"], audience=audience)
         if data["tenant_id"] != tenant_id or type(data["after_id"]) is not int or data["after_id"] < 0:
             raise ValueError("Invalid cursor scope")
-        return data["after_id"]
+        return data
     except (jwt.PyJWTError, KeyError, ValueError, TypeError):
         raise HTTPException(400, "Invalid cursor") from None
 
@@ -406,15 +412,24 @@ def _provider_download_settings(source_code: str) -> tuple[dict[str, str], bool,
 
 
 def _download_document(source_code: str, source_url: str, source_base_url: str):
+    guard = guard_for(source_code)
+    if guard:
+        guard.ensure_available()
     headers, verify_ssl, warmup_url = _provider_download_settings(source_code)
     with httpx.Client(follow_redirects=False, headers=headers, timeout=30, verify=verify_ssl) as client:
         if warmup_url:
             warmup = client.get(warmup_url)
+            if guard:
+                guard.check_response(warmup)
             if warmup.status_code >= 400:
                 warmup.raise_for_status()
         current_url = source_url
         for _ in range(DOCUMENT_DOWNLOAD_MAX_REDIRECTS + 1):
+            if guard:
+                guard.ensure_available()
             with client.stream("GET", current_url) as upstream:
+                if guard:
+                    guard.check_response(upstream)
                 if upstream.is_redirect:
                     location = upstream.headers.get("location")
                     next_url = _safe_source_url(urljoin(current_url, location or ""), source_base_url)
@@ -428,6 +443,8 @@ def _download_document(source_code: str, source_url: str, source_base_url: str):
                     raise HTTPException(413, "Source document exceeds the download limit")
                 total = 0
                 for chunk in upstream.iter_bytes(chunk_size=64 * 1024):
+                    if guard and not total:
+                        guard.check_response(upstream, prefix=chunk)
                     total += len(chunk)
                     if total > DOCUMENT_DOWNLOAD_MAX_BYTES:
                         raise HTTPException(413, "Source document exceeds the download limit")
@@ -534,8 +551,22 @@ def _tender_document_response(tender: Tender, document_id: str, session: Session
         raise HTTPException(404, "Tender document is unavailable in this integration scope")
     safe_name = document.name.replace('"', "'").replace("\n", " ").replace("\r", " ")
     disposition = f'filename="{safe_name}"' if safe_name.isascii() else f"filename*=UTF-8''{quote(safe_name, safe='')}"
+    # Check before response headers are sent so a challenge never becomes
+    # a successful document download. At most one bounded chunk is buffered.
+    stream = _download_document(tender.source.code, document.source_url, tender.source.base_url)
+    try:
+        first = next(stream, b"")
+    except (SourceBlocked, RedisError):
+        raise HTTPException(503, "Document source is temporarily unavailable") from None
+    except httpx.HTTPError:
+        raise HTTPException(502, "Document source did not respond") from None
+
+    def chunks():
+        yield first
+        yield from stream
+
     return StreamingResponse(
-        _download_document(tender.source.code, document.source_url, tender.source.base_url),
+        chunks(),
         media_type="application/octet-stream",
         headers={"Content-Disposition": f"attachment; {disposition}"},
     )

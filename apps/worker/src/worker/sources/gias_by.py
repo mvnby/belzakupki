@@ -2,7 +2,6 @@ from __future__ import annotations
 
 from collections.abc import Iterable
 from typing import Any
-import os
 from datetime import datetime, timezone
 from loguru import logger
 import httpx
@@ -28,8 +27,7 @@ GIAS_PROCEDURE_TYPES = {
 
 
 def should_verify_ssl() -> bool:
-    value = os.getenv("GOSZAKUPKI_VERIFY_SSL", "true").casefold()
-    return value not in {"0", "false", "no"}
+    return True
 
 
 def extract_region_fallback(item: dict) -> str | None:

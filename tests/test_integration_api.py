@@ -589,3 +589,52 @@ def test_notifications_can_be_disabled_without_touching_database(monkeypatch):
     from worker.notifications import _dispatch_notification_batch
     monkeypatch.setenv("WORKER_NOTIFICATIONS_ENABLED", "false")
     assert _dispatch_notification_batch(None) == (0, 0)
+
+
+def test_recovery_window_follows_signed_cursor_and_preserves_audience(integration, monkeypatch):
+    client, session, matches, headers = integration
+    source = _goszakupki_tender(integration).source
+    profile = SearchProfile(tenant_id=matches[0].profile.tenant_id, name="market", keywords=["climate"])
+    session.add(profile)
+    session.flush()
+    now = datetime.now(timezone.utc)
+    for days in (1, 9, 29, 31):
+        changed = now - timedelta(days=days, hours=1)
+        tender = Tender(source_id=source.id, external_id=str(9000 + days), title="Cooling",
+                        url=f"https://goszakupki.by/request/view/{days}", status="closed",
+                        updated_at=now - timedelta(days=40) if days == 9 else changed, deadline_at=changed)
+        session.add(tender)
+        session.flush()
+        session.add(TenderMatch(tender_id=tender.id, profile_id=profile.id, score=20))
+    session.commit()
+    monkeypatch.setenv("INTEGRATION_MARKET_PROFILE_IDS", str(profile.id))
+    monkeypatch.delenv("REDIS_URL", raising=False)
+    endpoint = "/api/v1/tender-market/publications"
+    assert client.get(endpoint, headers=headers).json()["items"] == []
+    result = client.get(endpoint, params={"history_days": 30, "limit": 1}, headers=headers).json()
+    assert result["history_days"] == 30 and len(result["source_health"]) == 4
+    assert all(item["state"] == "unknown" for item in result["source_health"])
+    cursor = result["next_cursor"]
+    page = client.get(endpoint, params={"cursor": cursor, "history_days": 1}, headers=headers).json()
+    assert page["history_days"] == 30
+    assert [item["external_id"] for item in page["items"]] == ["9009", "9029"]
+    assert all(not item["active"] for item in page["items"])
+    assert client.get(endpoint, params={"cursor": cursor + "x"}, headers=headers).status_code == 400
+    assert client.get(endpoint, params={"history_days": 31}, headers=headers).status_code == 422
+
+
+def test_source_denial_before_stream_returns_503(monkeypatch):
+    from types import SimpleNamespace
+    from apps.api import opportunities
+    from worker.source_guard import SourceBlocked
+
+    denied = Mock(side_effect=SourceBlocked())
+    monkeypatch.setattr(opportunities, "_document_links", lambda *args, **kwargs: (
+        [SimpleNamespace(id="1", name="spec.pdf", source_url="https://goszakupki.by/file")], True,
+    ))
+    monkeypatch.setattr(opportunities.guard_for("goszakupki_by"), "ensure_available", denied)
+    source = SimpleNamespace(code="goszakupki_by", base_url="https://goszakupki.by")
+    with pytest.raises(HTTPException) as error:
+        opportunities._tender_document_response(SimpleNamespace(source=source), "1", None)
+    assert error.value.status_code == 503
+    denied.assert_called_once()

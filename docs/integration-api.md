@@ -207,13 +207,23 @@ the integration tenant and exact market profile set.
 
 A sweep lists accepting notices with an upcoming deadline or a publication
 date within 30 days when the deadline is absent. It also includes notices
-with lifecycle updates within the last day. Consumers retire unseen notices
+with lifecycle updates within the last day. Use `history_days=30` on the first
+page after an outage to include updates and expired submission deadlines from
+the last 30 days. The signed cursor carries the window through the final page.
+Both requests include `source_health` for the authorised market profiles.
+Records contain the public source code, state (ok, unknown, blocked or failed)
+and last successful search timestamp. A blocked source retains its previous
+timestamp. Missing progress must not prevent retrieval of saved data.
+Consumers retire unseen notices
 only after the sweep completes. Each page holds at most 100 entries.
 The market projection contains public source facts. The collector skips AI
 and notifications for matches in these dedicated profiles.
 
-A scheduled market profile collects up to 20 notices per source. The
-Goszakupki, ICETRADE and GIAS adapters read the first page of each distinct search
+A scheduled Goszakupki search processes up to 60 notices per profile and
+120 for the global feed. It saves page positions in Redis after committing
+the records. Resumed global scans reread the head and overlap one page.
+The other sources collect up to 20 notices per profile.
+ICETRADE and GIAS read the first page of each distinct search
 and take turns selecting notices from those pages. This keeps later
 equipment queries in the sample when an earlier search fills a page.
 BUTB uses the public registry's subject search and reads its first page for

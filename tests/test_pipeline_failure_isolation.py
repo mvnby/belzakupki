@@ -138,3 +138,59 @@ def test_complete_pipeline_succeeds_and_only_then_stamps_profile(pipeline, kind)
         else:
             assert last_run == PREVIOUS_RUN.replace(tzinfo=None)
             redis.set.assert_called_with("belzakupki:task:ingest:global", "idle")
+
+
+def test_two_access_pauses_keep_market_cadence_without_a_false_success(pipeline, monkeypatch):
+    from worker.source_guard import SourceBlocked
+
+    sessions, calls, _, redis = pipeline
+    with sessions.begin() as session:
+        session.get(SearchProfile, 1).schedule_interval = "1h"
+    monkeypatch.setenv("INTEGRATION_MARKET_PROFILE_IDS", "1")
+    monkeypatch.setenv("INTEGRATION_PROFILE_IDS", "2")
+    for name in ("ingest_goszakupki_tenders", "ingest_icetrade_tenders"):
+        monkeypatch.setattr(tasks, name, MagicMock(side_effect=SourceBlocked()))
+    tasks.run_profile_task_job(1)
+    assert calls == ["ingest:butb_by", "ingest:gias_by"]
+    redis.set.assert_called_once_with("belzakupki:profile:1:deferred", "1", ex=3600)
+    assert [call.kwargs["mapping"]["state"] for call in redis.hset.call_args_list] == [
+        "blocked", "blocked", "ok", "ok",
+    ]
+    with sessions() as session:
+        assert session.get(SearchProfile, 1).last_run_at == PREVIOUS_RUN.replace(tzinfo=None)
+
+
+def test_job_retry_keeps_only_committed_sources(pipeline, monkeypatch):
+    _, calls, failures, _ = pipeline
+    job = MagicMock(meta={})
+    monkeypatch.setattr(tasks, "get_current_job", lambda: job)
+    failures["ingest:gias_by"] = "database"
+    with pytest.raises(tasks.PipelineIncompleteError):
+        tasks.run_ingest_task_job()
+    assert job.meta["completed_sources"] == list(SOURCES[:-1])
+    failures.clear()
+    calls.clear()
+    tasks.run_ingest_task_job()
+    assert [call for call in calls if call.startswith("ingest:")] == ["ingest:gias_by"]
+    # A new scheduled job gets a clean metadata dictionary.
+    job.meta = {}
+    calls.clear()
+    tasks.run_ingest_task_job()
+    assert calls[:4] == [f"ingest:{code}" for code in SOURCES]
+
+
+def test_scan_save_waits_for_commit(pipeline, monkeypatch):
+    sessions, _, _, _ = pipeline
+    scan = MagicMock()
+    monkeypatch.setattr(tasks, "GoszakupkiScan", lambda *args, **kwargs: scan)
+    with sessions() as db:
+        commit = db.commit
+        def fail_first():
+            db.commit = commit
+            raise RuntimeError("commit interrupted")
+        db.commit = fail_first
+        failures, _ = tasks._ingest_sources(db, profiles=None)
+        assert len(failures) == 1 and "commit interrupted" in failures[0]
+        scan.save.assert_not_called()
+        assert tasks._ingest_sources(db, profiles=None) == ([], False)
+        scan.save.assert_called_once()

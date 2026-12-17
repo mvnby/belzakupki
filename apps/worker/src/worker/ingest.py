@@ -19,6 +19,7 @@ from belzakupki_db.models import SearchProfile, Tender, TenderMatch, TenderSourc
 from belzakupki_db.enums import MatchStatus
 from belzakupki_db.integration_scope import isolated_market_profile_ids
 from worker.scoring import score_text
+from worker.source_guard import SourceBlocked, guard_for
 from worker.resource_limits import positive_int_env
 from worker.sources.base import parse_deadline_string
 from worker.sources.region_codes import GOSZAKUPKI_REGION_MAP
@@ -356,6 +357,7 @@ def ingest_goszakupki_tenders(
     search_preset: str | None = None,
     commit: bool = True,
     market_only: bool = False,
+    scan=None,
 ) -> IngestStats:
     """Сбор тендеров с goszakupki.by.
 
@@ -364,13 +366,21 @@ def ingest_goszakupki_tenders(
     """
     source = get_or_create_source(session, SOURCE_CODE, SOURCE_NAME, BASE_URL)
 
+    scan_options = {"scan": scan} if scan is not None else {}
     if profiles is not None:
         from worker.sources.goszakupki_by import fetch_dynamic_tenders
-        items = fetch_dynamic_tenders(profiles, limit=limit, balanced=market_only)
+        items = fetch_dynamic_tenders(profiles, limit=limit, balanced=market_only, **scan_options)
     elif search_preset == "hvac-vitebsk":
         items = fetch_hvac_vitebsk_tenders(limit=limit)
     elif search_preset is None:
-        items = fetch_tenders(limit=limit)
+        if scan is not None:
+            scan.seed_feed(lambda: session.execute(
+                select(Tender.external_id, Tender.raw_data)
+                .where(Tender.source_id == source.id,
+                       Tender.created_at >= datetime.now(timezone.utc) - timedelta(days=1))
+                .order_by(Tender.id.desc()).limit(120)
+            ))
+        items = fetch_tenders(limit=limit, **scan_options)
     else:
         raise ValueError(f"Unknown goszakupki search preset: {search_preset}")
 
@@ -747,6 +757,9 @@ def run_ai_analysis_for_new_matches(
                     session.flush()
                     continue
 
+                guard = guard_for(source_code)
+                if guard:
+                    guard.ensure_available()
                 # Stage 1: Metadata-based relevance check
                 metadata_analysis = analyze_relevance_by_metadata(
                     title=tender.title,
@@ -830,13 +843,19 @@ def run_ai_analysis_for_new_matches(
                                 headers = build_headers()
 
                             with httpx.Client(follow_redirects=True, headers=headers, verify=verify, timeout=20) as client:
+                                if guard:
+                                    guard.ensure_available()
                                 if source_code == "goszakupki_by":
-                                    client.get("https://goszakupki.by")
+                                    warmup = client.get("https://goszakupki.by")
+                                    guard.check_response(warmup)
+                                    guard.ensure_available()
                                 elif source_code == "butb_by":
                                     client.get("https://zakupki.butb.by/")
                             
                                 MAX_SIZE_LIMIT = 15 * 1024 * 1024
                                 with client.stream("GET", file_url) as r:
+                                    if guard:
+                                        guard.check_response(r)
                                     r.raise_for_status()
                                     content_length = r.headers.get("Content-Length")
                                     if content_length and int(content_length) > MAX_SIZE_LIMIT:
@@ -845,6 +864,8 @@ def run_ai_analysis_for_new_matches(
                                     total_bytes = 0
                                     with open(local_path, "wb") as f:
                                         for chunk in r.iter_bytes(chunk_size=8192):
+                                            if guard and not total_bytes:
+                                                guard.check_response(r, prefix=chunk)
                                             total_bytes += len(chunk)
                                             if total_bytes > MAX_SIZE_LIMIT:
                                                 raise ValueError("File size exceeded limit of 15 MB during download")
@@ -882,6 +903,8 @@ def run_ai_analysis_for_new_matches(
                                     )
                                     session.add(doc)
                                 session.flush()
+                        except SourceBlocked:
+                            raise
                         except Exception as e:
                             logger.warning(f"Failed to download/extract file {file_name}: {e}")
                         finally:
@@ -916,6 +939,11 @@ def run_ai_analysis_for_new_matches(
                 session.add(match)
                 session.flush()
 
+        except SourceBlocked:
+            # The credit savepoint rolls back. Retry unresolved matches after
+            # recovery without paying for the same metadata on every poll.
+            logger.info("Deferring AI analysis for paused source {}", source_code)
+            break
         except Exception as e:
             logger.error(f"Error during AI analysis of match {match.id}: {e}")
 
@@ -1039,6 +1067,9 @@ def check_results_for_active_tenders(
                     logger.info(f"Successfully saved result for tender {tender.id}: status={tender_status}, winner={db_result.winner_name}, price={db_result.contract_price}")
             else:
                 logger.info(f"No result protocol found yet for tender {tender.id} ({tender.url})")
+        except SourceBlocked:
+            # Leave results unresolved for the next scan after recovery.
+            continue
         except Exception as e:
             logger.error(f"Failed to check results for tender {tender.id}: {e}")
             

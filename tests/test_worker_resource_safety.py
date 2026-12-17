@@ -215,6 +215,7 @@ def test_failed_ai_rows_advance_cursor_without_starving_later_ids(monkeypatch) -
     from worker.ingest import run_ai_analysis_for_new_matches
 
     monkeypatch.setenv("DEEPSEEK_TOKEN", "configured")
+    monkeypatch.setattr("worker.ingest.guard_for", MagicMock())
     matches = []
     for match_id in (1, 2, 3):
         match = MagicMock(id=match_id)

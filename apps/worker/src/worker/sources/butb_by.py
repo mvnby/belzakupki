@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 from collections.abc import Iterable
-import os
 import re
 from typing import Any
 from datetime import datetime, timezone, timedelta
@@ -23,8 +22,7 @@ _MAX_REGISTRY_BYTES = 2 * 1024 * 1024
 
 
 def should_verify_ssl() -> bool:
-    value = os.getenv("GOSZAKUPKI_VERIFY_SSL", "true").casefold()
-    return value not in {"0", "false", "no"}
+    return True
 
 
 def parse_date(date_str: str | None) -> datetime | None:
