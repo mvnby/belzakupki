@@ -1,0 +1,11 @@
+[Unit]
+Description=Check HONOR every 30 seconds from BY
+
+[Timer]
+OnBootSec=60
+OnUnitActiveSec=30
+AccuracySec=1s
+Unit=honor-watch.service
+
+[Install]
+WantedBy=timers.target
