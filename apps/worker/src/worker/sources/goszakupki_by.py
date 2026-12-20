@@ -11,6 +11,7 @@ import httpx
 from bs4 import BeautifulSoup
 
 from worker.source_guard import SourceBlocked, guard_for
+from worker.sources.proxy import source_proxy_options
 from worker.sources.canonical import normalize_procurement_url
 from worker.sources.base import extract_external_id, normalize_html_text, select_search_results
 from worker.sources.goszakupki_lots import native_lots
@@ -240,6 +241,7 @@ def fetch_tenders(
         headers=build_headers(),
         timeout=10,
         verify=verify,
+        **source_proxy_options("goszakupki_by"),
     ) as client:
         first = None
         if search is None:
@@ -284,6 +286,7 @@ def fetch_tenders_for_searches(
         headers=build_headers(),
         timeout=10,
         verify=verify,
+        **source_proxy_options("goszakupki_by"),
     ) as client:
         _get(client, BASE_URL)
 
@@ -383,6 +386,7 @@ def fetch_tender_html(
         headers=headers,
         timeout=timeout,
         verify=verify,
+        **source_proxy_options("goszakupki_by"),
     ) as client:
         if max_page_bytes is None:
             _get(client, BASE_URL)
@@ -830,6 +834,7 @@ def fetch_tender_result(
         headers=headers,
         timeout=15,
         verify=verify,
+        **source_proxy_options("goszakupki_by"),
     ) as client:
         # Warm up session
         _get(client, BASE_URL)

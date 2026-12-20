@@ -33,3 +33,19 @@ jobs:
       - run: python -m pip install -e '.[dev]'
       - run: python -m pytest
       - run: bash -n deploy.sh
+  procurement-proxy:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: ops/honor
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: ops/honor/go.mod
+          cache-dependency-path: ops/honor/go.sum
+      - run: go test -race ./...
+      - run: go vet ./... && GOOS=windows GOARCH=amd64 go vet ./...
+      - run: CGO_ENABLED=0 go build -trimpath -o relay .
+      - run: GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -o HonorProcurement.exe .
+      - run: HONOR_IP=100.64.0.10 BY_IP=100.64.0.11 docker compose config --quiet
