@@ -145,3 +145,8 @@ To remove it or rotate credentials, stop and delete that service with sc.exe,
 then remove only its installation directory under Program Files and the
 HonorBattery Application event source. Reinstall with the new token if needed.
 Leave HonorProcurement and other DevBot integrations unchanged.
+
+## Availability alerts from BY
+
+The [independent systemd monitor](watch/README.md) checks the HONOR Tailscale
+peer every 30 seconds from BY. It can report outages while the laptop is off.
