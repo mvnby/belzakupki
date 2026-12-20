@@ -239,3 +239,11 @@ after 31 days. Storage is limited to 512 MiB and 8192 entries, with a 1 GiB
 free-space reserve. Cache eviction leaves order attachments untouched.
 Rollback by deploying the previous collector SHA before rolling back Kitlane.
 The previous version ignores the new JSON fields and volume.
+
+## Selective procurement proxy
+
+The worker reads `GOSZAKUPKI_PROXY` and `ICETRADE_PROXY` independently.
+Empty values preserve direct production routing. Connect and test the
+[private relay](../ops/honor/README.md) before enabling either setting.
+Do not set a process-wide HTTP proxy. Uncached document reads by the API
+remain on its existing connection. Keep shared source cooldowns intact.

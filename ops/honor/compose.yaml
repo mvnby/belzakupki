@@ -1,0 +1,46 @@
+name: honor-egress
+services:
+  tailnet:
+    image: tailscale/tailscale@sha256:72c1e19e0aedca96b8533bbb0b4368564410ff20b17e53b804eb6c1f04a31be4
+    container_name: belzakupki-honor-net
+    hostname: belzakupki-by
+    entrypoint: ["/usr/local/bin/tailscaled"]
+    command:
+      - --tun=userspace-networking
+      - --statedir=/var/lib/tailscale
+      - --socket=/tmp/ts.sock
+      - --outbound-http-proxy-listen=127.0.0.1:1055
+    restart: unless-stopped
+    networks:
+      collector:
+        aliases: [honor-proxy]
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    tmpfs:
+      - /tmp:mode=1777,size=8m
+      - /run:size=4m
+    volumes:
+      - state:/var/lib/tailscale
+    mem_limit: 128m
+    pids_limit: 80
+    logging: &logs
+      driver: json-file
+      options: {max-size: "2m", max-file: "2"}
+  relay:
+    build: .
+    network_mode: service:tailnet
+    command: ["-honor", "${HONOR_IP:?Set HONOR_IP}", "-peer", "${BY_IP:-}"]
+    restart: unless-stopped
+    mem_limit: 48m
+    pids_limit: 40
+    logging: *logs
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+networks:
+  collector:
+    external: true
+    name: belzakupki_default
+volumes:
+  state:

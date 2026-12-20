@@ -13,6 +13,7 @@ from bs4 import BeautifulSoup
 from tenacity import retry, stop_after_attempt, wait_exponential, retry_if_exception
 
 from worker.source_guard import SourceBlocked, guard_for
+from worker.sources.proxy import source_proxy_options
 from worker.sources.base import extract_external_id, normalize_html_text, select_search_results
 from worker.sources.canonical import normalize_procurement_url, tender_canonical_url
 from worker.sources.region_codes import ICETRADE_REGION_MAP, map_regions
@@ -84,12 +85,11 @@ def _apply_throttling() -> None:
 
 
 def _create_client(verify_ssl: bool) -> httpx.Client:
-    proxy = os.getenv("ICETRADE_PROXY")
     return httpx.Client(
         follow_redirects=True,
         timeout=15,
         verify=verify_ssl,
-        proxy=proxy,
+        **source_proxy_options("icetrade_by"),
     )
 
 

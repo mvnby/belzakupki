@@ -21,6 +21,7 @@ from belzakupki_db.integration_scope import isolated_market_profile_ids
 from worker.scoring import score_text
 from worker.market_terms import market_keywords, market_search_profiles, market_text
 from worker.source_guard import SourceBlocked, guard_for
+from worker.sources.proxy import source_proxy_options
 from worker.resource_limits import positive_int_env
 from worker.sources.base import parse_deadline_string
 from worker.sources.region_codes import GOSZAKUPKI_REGION_MAP
@@ -865,7 +866,10 @@ def run_ai_analysis_for_new_matches(
                                 verify = should_verify_ssl()
                                 headers = build_headers()
 
-                            with httpx.Client(follow_redirects=True, headers=headers, verify=verify, timeout=20) as client:
+                            with httpx.Client(
+                                follow_redirects=True, headers=headers, verify=verify, timeout=20,
+                                **source_proxy_options(source_code),
+                            ) as client:
                                 if guard:
                                     guard.ensure_available()
                                 if source_code == "goszakupki_by":
