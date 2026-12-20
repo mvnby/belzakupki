@@ -26,6 +26,7 @@ def upstream(monkeypatch):
     monkeypatch.setattr(httpx, "Client", lambda **kw: client(transport=httpx.MockTransport(handle), **kw))
     redis = MagicMock()
     redis.exists.return_value = 0
+    redis.get.return_value = b"token"
     monkeypatch.setattr("worker.source_guard._redis", lambda: redis)
     return handle
 
@@ -158,11 +159,15 @@ def test_suspended_site_never_warms_up_or_fetches_details(upstream, monkeypatch,
 
 
 @pytest.mark.parametrize("status", [200, 302, 403, 503])
-def test_global_probe_has_no_warmup_and_only_reopens_for_valid_results(upstream, monkeypatch, status):
+def test_global_probe_reuses_guest_session_and_only_reopens_for_valid_results(upstream, monkeypatch, status):
+    monkeypatch.setenv("GOSZAKUPKI_COOKIE", "personal=must-not-be-sent")
     monkeypatch.setattr(gos.guard, "claim_probe", lambda: b"token")
     complete = Mock()
     monkeypatch.setattr(gos.guard, "complete_probe", complete)
-    upstream.return_value = httpx.Response(status, text=listing([1], 1), headers={"Location": "/"})
+    upstream.side_effect = [
+        httpx.Response(200, text="home", headers={"Set-Cookie": "guest=example; Path=/; Secure"}),
+        httpx.Response(status, text=listing([1], 1), headers={"Location": "/site/login"}),
+    ]
     if status == 200:
         assert gos.fetch_tenders(limit=1)[0]["external_id"] == "1"
         complete.assert_called_once_with(b"token")
@@ -170,8 +175,29 @@ def test_global_probe_has_no_warmup_and_only_reopens_for_valid_results(upstream,
         with pytest.raises(SourceBlocked):
             gos.fetch_tenders(limit=1)
         complete.assert_not_called()
+    assert [str(call.args[0].url) for call in upstream.call_args_list] == [gos.BASE_URL, gos.URL]
+    assert "cookie" not in upstream.call_args_list[0].args[0].headers
+    assert upstream.call_args.args[0].headers["cookie"] == "guest=example"
+
+
+@pytest.mark.parametrize("response", [
+    httpx.Response(302, headers={"Location": "/site/login"}),
+    httpx.Response(403), httpx.Response(429), httpx.Response(503), httpx.Response(204),
+    httpx.Response(200, text="<title>Verification</title>"),
+    httpx.Response(200, text="<title>Вход в систему</title>"),
+    httpx.Response(200, text="<title>CAPTCHA</title>"),
+    httpx.ReadTimeout("timeout"),
+])
+def test_probe_stops_at_failed_guest_session(upstream, monkeypatch, response):
+    monkeypatch.setattr(gos.guard, "claim_probe", lambda: b"token")
+    complete = Mock()
+    monkeypatch.setattr(gos.guard, "complete_probe", complete)
+    upstream.side_effect = [response]
+    with pytest.raises(SourceBlocked):
+        gos.fetch_tenders(limit=1)
+    complete.assert_not_called()
     upstream.assert_called_once()
-    assert str(upstream.call_args.args[0].url) == gos.URL
+    assert str(upstream.call_args.args[0].url) == gos.BASE_URL
 
 
 def test_streamed_verification_page_is_not_returned_as_a_document(upstream):
@@ -197,11 +223,14 @@ def test_invalid_successful_probe_does_not_reopen(upstream, monkeypatch):
     monkeypatch.setattr(gos.guard, "claim_probe", lambda: b"token")
     complete = Mock()
     monkeypatch.setattr(gos.guard, "complete_probe", complete)
-    upstream.return_value = httpx.Response(200, text=listing([1], 1).replace("/request/view/1", "/site/login"))
+    upstream.side_effect = [
+        httpx.Response(200, text="home"),
+        httpx.Response(200, text=listing([1], 1).replace("/request/view/1", "/site/login")),
+    ]
     with pytest.raises(SourceBlocked):
         gos.fetch_tenders(limit=1)
     complete.assert_not_called()
-    upstream.assert_called_once()
+    assert upstream.call_count == 2
 
 
 def test_fresh_globally_collected_rows_are_the_only_bootstrap_boundary(upstream):

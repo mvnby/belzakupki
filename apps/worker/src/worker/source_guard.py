@@ -76,6 +76,11 @@ class SourceGuard:
 
         return redis.transaction(claim, self._pending, self._cooldown, value_from_callable=True)
 
+    def ensure_probe_current(self, token: bytes) -> None:
+        """Stop a multi-step probe if its lease expired or a newer denial arrived."""
+        if not token or _redis().get(self._cooldown) != token:
+            raise SourceBlocked(f"{self.source} probe superseded")
+
     def complete_probe(self, token: bytes) -> None:
         """A late successful response cannot clear a newer block or lease."""
         def release(pipe):
