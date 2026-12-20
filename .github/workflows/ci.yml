@@ -48,4 +48,5 @@ jobs:
       - run: go vet ./... && GOOS=windows GOARCH=amd64 go vet ./...
       - run: CGO_ENABLED=0 go build -trimpath -o relay .
       - run: GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -o HonorProcurement.exe .
+      - run: GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -o HonorBattery.exe ./battery
       - run: HONOR_IP=100.64.0.10 BY_IP=100.64.0.11 docker compose config --quiet

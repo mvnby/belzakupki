@@ -101,3 +101,47 @@ directory. Preserve the state volume. To suspend the service on Windows, use
 `Stop-Service HonorProcurement`, `Set-Service HonorProcurement -StartupType Disabled`
 and `Disable-NetFirewallRule -Name HonorProcurement` from an elevated shell.
 These commands do not change RDP or SSH.
+
+## Optional battery warning on Windows
+
+HonorBattery is independent of the proxy, Docker, the worker and any signed-in
+desktop. The service reads GetSystemPowerStatus every 30 seconds. On battery
+at or below 20% it sends one Russian Telegram warning about the planned 15%
+hibernation. Windows power policy controls hibernation separately. Check it
+before installation. Unknown samples and AC power never trigger a warning.
+The local sent marker survives restarts. Two consecutive AC samples, or one
+AC sample above 20%, rearm the alert. Network failures back off to two minutes
+and honor Telegram retry_after. A lost acknowledgement can cause a duplicate.
+Complete network loss through hibernation can prevent delivery.
+
+Build from ops/honor with the same Go version as the proxy.
+
+```sh
+go test -race ./...
+GOOS=windows GOARCH=amd64 go vet ./...
+GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -o HonorBattery.exe ./battery
+```
+
+Transfer just the executable over a trusted channel and compare its SHA-256.
+Running with `--check` only reads battery data. For setup, run the executable
+without arguments as administrator in a Windows console. Enter the dedicated
+alert bot token at the hidden prompt. Confirm the bot name and send the
+displayed pairing code to its private chat, then press Enter. The installer
+checks one pending batch without advancing the Telegram offset. With another
+polling consumer, type ID instead and use a known private chat ID. With a
+webhook, the installer skips polling automatically. It never changes webhook
+settings. There is no polling after installation.
+
+LocalService runs with the HonorBattery service SID. Machine DPAPI plus a
+protected directory ACL restricts access to the bot settings. No inbound port
+is needed. The service sends one installation test with the actual charge.
+Check for READY, the message in the intended chat, the automatic startup
+setting and the Application log source HonorBattery. No token, message content
+or chat ID belongs in the logs. The test is not repeated on Windows restart.
+After an incomplete setup inspect the service and its files before retrying.
+
+To suspend alerts as administrator, stop HonorBattery and disable its startup.
+To remove it or rotate credentials, stop and delete that service with sc.exe,
+then remove only its installation directory under Program Files and the
+HonorBattery Application event source. Reinstall with the new token if needed.
+Leave HonorProcurement and other DevBot integrations unchanged.
