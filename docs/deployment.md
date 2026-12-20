@@ -192,8 +192,12 @@ are described in the [integration API contract](integration-api.md#get-apiv1oppo
 
 Goszakupki and IceTrade share the Redis service and use independent keys.
 A denial or a verification page sets a one-hour cooldown. After expiry only
-a global search can obtain a single probe. A validated listing reopens that
-source. Check the TTL of `belzakupki:<source_code>:cooldown` and presence of
+a global search can obtain a single probe. IceTrade performs one listing GET.
+Goszakupki opens its guest session with one homepage GET, checks the lease
+again, then fetches the first unfiltered page once with the same client.
+Neither probe follows redirects. A failed step leaves the pause in place.
+Only a validated listing reopens that source.
+Check the TTL of `belzakupki:<source_code>:cooldown` and presence of
 `belzakupki:<source_code>:probe-required`. A missing cooldown with a pending
 probe is normal until the next global job. Never clear the keys to retry.
 The scheduler defers an otherwise successful profile for its usual interval

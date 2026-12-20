@@ -226,3 +226,27 @@ def test_unrecognized_http_200_is_not_a_healthy_empty_search(redis, request_hand
         ice.fetch_tenders(limit=1)
     request_handler.return_value = httpx.Response(200, text='<table id="auctions-list"></table>')
     assert ice.fetch_tenders(limit=1) == []
+
+
+def test_goszakupki_lost_probe_stops_before_listing(redis):
+    from worker.sources import goszakupki_by as gos
+
+    with pytest.raises(SourceBlocked):
+        gos.guard.check_response(httpx.Response(403))
+    redis.expire_timers()
+
+    def home(request):
+        assert request.url.path == "/"
+        with pytest.raises(SourceBlocked):
+            gos.guard.claim_probe()
+        with pytest.raises(SourceBlocked):
+            gos.guard.check_response(httpx.Response(429))
+        return httpx.Response(200, text="home")
+
+    handle = Mock(side_effect=home)
+    with httpx.Client(transport=httpx.MockTransport(handle)) as client:
+        with pytest.raises(SourceBlocked):
+            gos._global_start(client)
+    handle.assert_called_once()
+    assert gos.guard.requires_probe(redis)
+    assert gos.guard.pause_remaining(redis) == 3600

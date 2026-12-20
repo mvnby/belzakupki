@@ -185,12 +185,31 @@ def _global_start(client: httpx.Client) -> str | None:
     if token is None:
         _get(client, BASE_URL)
         return None
+    return _guest_probe(client, token)
 
-    # A probe owns a single request. Do not warm up or follow redirects.
-    try:
-        response = client.get(URL, follow_redirects=False)
+
+def _guest_probe(client: httpx.Client, token: bytes) -> str:
+    # A fresh guest session needs the homepage before the public listing.
+    # One lease covers both GETs. Never follow a redirect during recovery.
+    client.headers.pop("Cookie", None)
+    client.cookies.clear()
+
+    def page(url: str) -> httpx.Response:
+        response = client.get(url, follow_redirects=False)
         guard.check_response(response)
-        response.raise_for_status()
+        if response.status_code != 200:
+            raise SourceBlocked(f"Goszakupki probe HTTP {response.status_code}")
+        if re.search(
+            r"<title[^>]*>\s*(?:captcha|проверка безопасности|вход|авторизация|sign in|login)\b",
+            response.text[:8192], re.IGNORECASE,
+        ):
+            raise SourceBlocked("Goszakupki guest access unavailable")
+        return response
+
+    try:
+        page(BASE_URL)
+        guard.ensure_probe_current(token)
+        response = page(URL)
         rows, _ = _scan_page(response.text, None, 1)
         if not rows or not all(
             (normalize_procurement_url(row["url"]) or "").startswith(BASE_URL + "/") for row in rows
