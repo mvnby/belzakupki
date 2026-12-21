@@ -5,7 +5,7 @@ from urllib.parse import urljoin, urlparse
 
 import httpx
 
-from worker.source_guard import guard_for
+from worker.source_guard import guard_for, invalid_document_prefix
 from worker.sources.proxy import source_proxy_options
 
 DOCUMENT_DOWNLOAD_MAX_BYTES = 25 * 1024 * 1024
@@ -106,12 +106,19 @@ def download_document(source_code: str, source_url: str, source_base_url: str, *
                 for chunk in upstream.iter_bytes(chunk_size=64 * 1024):
                     if guard and not total:
                         guard.check_response(upstream, prefix=chunk)
+                        kind = upstream.headers.get("content-type", "").partition(";")[0].strip().lower()
+                        if source_code == "goszakupki_by" and (
+                            kind in {"text/html", "application/xhtml+xml"} or invalid_document_prefix(chunk)
+                        ):
+                            raise DocumentError(502, "Source returned a page instead of a document")
                     if monotonic() > deadline:
                         raise httpx.TimeoutException("Document read timed out")
                     total += len(chunk)
                     if total > DOCUMENT_DOWNLOAD_MAX_BYTES:
                         raise DocumentError(413, "Source document exceeds the download limit")
                     yield chunk
+                if not total:
+                    raise DocumentError(502, "Empty document response")
                 if content_length and not upstream.headers.get("content-encoding") and total != int(content_length):
                     raise DocumentError(502, "Truncated document response")
                 return

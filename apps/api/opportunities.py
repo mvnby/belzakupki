@@ -64,6 +64,8 @@ class TenderSummary(BaseModel):
     contacts: Any = None
     lots: list[NativeTenderLot] = Field(default_factory=list)
     lot_inventory_complete: bool = False
+    document_count: int | None = None
+    document_inventory_complete: bool = False
 
 
 class Opportunity(BaseModel):
@@ -284,60 +286,107 @@ def _attachment_links(attachments, base_url: str) -> tuple[dict[str, tuple[str, 
     return links, complete
 
 
-def _delegated_files(tender: Tender, session: Session):
-    if tender.source.code != GIAS:
-        return None, []
+def _gos_files(key: str, attachments, complete: bool):
+    """Check the exact procedure kind and id, including any related-page links."""
+    links, valid = _attachment_links(attachments, BASE)
+    path = key.replace("/view/", "/get-file/")
+    for ident, (_, url) in list(links.items()):
+        # Older publications serve unnumbered /get-file/<filename> links.
+        if url.split("?", 1)[0] != path and not re.fullmatch(
+            re.escape(BASE) + r"/get-file/[^/?#]+(?:\?[^#]*)?", url
+        ):
+            del links[ident]
+            valid = False
+    return links, complete and (valid or attachments in ([], ()))
+
+
+def _gos_enabled(session: Session) -> bool:
+    return session.scalar(select(TenderSource.is_active).where(TenderSource.code == GOS)) is not False
+
+
+def _saved_documents(tender: Tender, gos_enabled: bool):
+    """No page reads, document downloads or extracted text in the feed."""
     raw = tender.raw_data or {}
+    attachments = raw.get("attachments")
+    code = tender.source.code
+    if code == GOS:
+        key = original_url(GOS, tender.url, tender.external_id, raw)
+        if not key:
+            return {}, False, None
+        # An empty array also occurs on search-only rows and failed page reads.
+        checked = raw.get("original_inventory_complete", bool(attachments)) is True
+        links, complete = _gos_files(key, attachments, checked)
+        return links, complete, None
+
+    links, complete = _attachment_links(attachments, tender.source.base_url)
+    if code != GIAS or links or not gos_enabled:
+        return links, complete, None
     key = original_url(GIAS, tender.url, tender.external_id, raw)
     if not key:
-        return None, []
-    if session.scalar(select(TenderSource.is_active).where(TenderSource.code == GOS)) is False:
-        return None, []
-    files = verified_files(key, raw.get("attachments"), raw["raw_data"].get("links"))
-    return (key, files) if files else (None, [])
+        return {}, False, None
+    files = verified_files(key, attachments, raw["raw_data"].get("links"))
+    links, valid = _attachment_links(files, BASE)
+    return links, valid and raw.get("original_inventory_complete") is True, key
+
+
+def _extend_inventory(saved, incoming, complete):
+    # Keep existing name+URL identifiers stable when GIAS and the original
+    # describe a file differently. A partial lookup must not erase old links.
+    known = {url for _, url in saved.values()}
+    current = {url for _, url in incoming.values()}
+    for ident, pair in incoming.items():
+        if pair[1] not in known:
+            if len(saved) == MAX_DOCUMENTS:
+                return False
+            saved[ident] = pair
+            known.add(pair[1])
+    return complete and known == current
 
 
 def _document_links(
-    tender: Tender, session: Session, *, include_text: bool = True,
-) -> tuple[list[TenderDocumentLink], bool]:
-    raw = tender.raw_data or {}
-    links, complete = _attachment_links(raw.get("attachments"), tender.source.base_url)
-    from_saved_inventory = bool(links)
-    if not links and tender.source.code == "goszakupki_by":
-        live = _goszakupki_inventory(tender)
+    tender: Tender, session: Session, *, include_text: bool = True, requested_id: str | None = None,
+) -> tuple[list[TenderDocumentLink], bool, str | None]:
+    code = tender.source.code
+    links, complete, origin = _saved_documents(tender, code != GIAS or _gos_enabled(session))
+    stored = set(links) if include_text and not origin else set()
+    key = origin
+    if code == GOS and tender.source.is_active:
+        key = original_url(GOS, tender.url, tender.external_id, tender.raw_data or {})
+    if origin and not complete and requested_id not in links:
+        # Only public file metadata crosses profiles. Never expose the mirror's
+        # extracted text, identity as an authorized tender or customer details.
+        mirror = session.scalar(select(Tender).join(TenderSource).where(
+            TenderSource.code == GOS, TenderSource.is_active.is_(True),
+            Tender.external_id == origin.rsplit("/", 1)[-1],
+        ))
+        if mirror and original_url(GOS, mirror.url, mirror.external_id, mirror.raw_data or {}) == origin:
+            native, checked, _ = _saved_documents(mirror, True)
+            complete = _extend_inventory(links, native, checked)
+    if key and not complete and requested_id not in links:
+        live = refresh_inventory(key)
         if live is not None:
-            links, complete = _attachment_links(live.attachments, tender.source.base_url)
-            complete = complete and live.complete
-    if links and tender.source.code == GOS:
-        key = original_url(GOS, tender.url, tender.external_id, raw)
-        for ident, (_, url) in list(links.items()):
-            # A native detail may also contain links to a related procedure.
-            if re.search(r"/[^/]+/get-file/[0-9]+(?:[?#]|$)", url.removeprefix(BASE)):
-                if not key or url.split("?", 1)[0] != key.replace("/view/", "/get-file/"):
-                    del links[ident]
-                    complete = False
-        if raw.get("original_inventory_complete") is False:
-            complete = False
+            current, checked = _gos_files(key, live.attachments, live.complete)
+            complete = _extend_inventory(links, current, checked)
     extracted_by_name = {}
-    if include_text and from_saved_inventory:
+    if stored:
         extracted_by_name = {
             document.file_name: document.content
             for document in session.scalars(select(TenderDocument).where(TenderDocument.tender_id == tender.id))
         }
     documents = []
-    for key, (name, source_url) in links.items():
-        extracted_text = extracted_by_name.get(name)
+    for ident, (name, source_url) in links.items():
+        extracted_text = extracted_by_name.get(name) if ident in stored else None
         documents.append(TenderDocumentLink(
-            id=key, name=name, source_url=source_url,
+            id=ident, name=name, source_url=source_url,
             extracted_text=extracted_text[:EXTRACTED_DOCUMENT_TEXT_LIMIT] if extracted_text else None,
             extracted_text_truncated=bool(extracted_text and len(extracted_text) > EXTRACTED_DOCUMENT_TEXT_LIMIT),
         ))
-    return documents, complete
+    return documents, complete, origin
 
 
 def _goszakupki_inventory(tender: Tender) -> PublicInventory | None:
-    canonical = tender_canonical_url(tender.source.code, tender.url, tender.raw_data or {})
-    if canonical and canonical.rsplit("/", 1)[-1] == str(tender.external_id):
+    canonical = original_url(GOS, tender.url, tender.external_id, tender.raw_data or {})
+    if canonical and tender.source.is_active:
         return refresh_inventory(canonical)
     return None
 
@@ -444,15 +493,7 @@ def tender_detail(
 
 def _tender_detail_response(tender: Tender, session: Session, *, include_customer: bool = True) -> TenderDetail:
     raw = tender.raw_data or {}
-    documents, document_inventory_complete = _document_links(tender, session, include_text=include_customer)
-    origin = None
-    if not documents:
-        origin, files = _delegated_files(tender, session)
-        if origin:
-            links, _ = _attachment_links(files, BASE)
-            documents = [TenderDocumentLink(id=key, name=name, source_url=url)
-                         for key, (name, url) in links.items()]
-            document_inventory_complete = bool(raw.get("original_inventory_complete")) and len(links) == len(files)
+    documents, document_inventory_complete, origin = _document_links(tender, session, include_text=include_customer)
     lots, lot_inventory_complete = _tender_lots(tender)
     return TenderDetail(
         source=tender.source.code,
@@ -494,16 +535,10 @@ def tender_document(
 
 
 def _tender_document_response(tender: Tender, document_id: str, session: Session) -> StreamingResponse:
-    documents, _ = _document_links(tender, session, include_text=False)
+    documents, _, key = _document_links(tender, session, include_text=False, requested_id=document_id)
     source, base = tender.source.code, tender.source.base_url
-    key = None
-    if not documents:
-        key, files = _delegated_files(tender, session)
-        if key:
-            source, base = GOS, BASE
-            links, _ = _attachment_links(files, base)
-            documents = [TenderDocumentLink(id=ident, name=name, source_url=url)
-                         for ident, (name, url) in links.items()]
+    if key:
+        source, base = GOS, BASE
     elif source == GOS and getattr(tender, "url", None):
         key = original_url(GOS, tender.url, tender.external_id, tender.raw_data or {})
     document = next((item for item in documents if item.id == document_id), None)
@@ -572,11 +607,13 @@ def opportunities(
     rows = rows[:limit]
     now = datetime.now(timezone.utc)
     items = []
+    gos_enabled = not any(m.tender.source.code == GIAS for m in rows) or _gos_enabled(session)
     for match in rows:
         tender = match.tender
         raw = tender.raw_data or {}
         status = relevance_status(match)
         lots, lot_inventory_complete = _saved_lots_summary(tender, raw)
+        links, docs_complete, _ = _saved_documents(tender, gos_enabled)
         items.append(Opportunity(
             id=match.id, updated_at=max(utc(match.updated_at), utc(tender.updated_at), utc(match.profile.updated_at)),
             profile=ProfileSummary(id=match.profile.id, name=match.profile.name),
@@ -594,6 +631,8 @@ def opportunities(
                 published_at=utc(tender.published_at) if tender.published_at else None,
                 estimated_value=raw.get("estimated_value"), contacts=raw.get("contacts"),
                 lots=lots, lot_inventory_complete=lot_inventory_complete,
+                document_count=len(links) if links or docs_complete else None,
+                document_inventory_complete=docs_complete,
             ), reason=match.reason or "", ai_analysis=match.ai_analysis,
         ))
     next_cursor = jwt.encode(

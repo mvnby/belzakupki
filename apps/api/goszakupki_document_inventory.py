@@ -9,7 +9,7 @@ from time import monotonic
 
 from bs4 import BeautifulSoup
 
-from worker.sources.goszakupki_by import attachments_from_page, fetch_tender_html
+from worker.sources.goszakupki_by import attachments_from_page, explicitly_empty_inventory, fetch_tender_html
 from worker.sources.goszakupki_lots import native_lots
 
 MAX_DOCUMENTS = 100
@@ -66,13 +66,13 @@ def refresh_inventory(canonical_url: str) -> PublicInventory | None:
         lots, lots_complete = native_lots(page) or ([], False)
         bounded_lots = tuple({key: value[:1000] for key, value in lot.items()} for lot in lots[:MAX_LOTS])
         result = PublicInventory(
-            bounded, complete=bool(bounded) and len(bounded) == len(attachments),
+            bounded, complete=len(bounded) == len(attachments) and (bool(bounded) or explicitly_empty_inventory(page)),
             lots=bounded_lots, lots_complete=lots_complete and list(bounded_lots) == lots,
         )
     except Exception as error:
         logger.warning("Goszakupki document inventory unavailable: %s", type(error).__name__)
     finally:
-        expires = monotonic() + (_CACHE_SECONDS if result and (result.attachments or result.lots) else _FAILURE_RETRY_SECONDS)
+        expires = monotonic() + (_CACHE_SECONDS if result and (result.complete or result.attachments or result.lots) else _FAILURE_RETRY_SECONDS)
         with _lock:
             _cache[canonical_url] = (expires, result)
             if len(_cache) > _MAX_ENTRIES:

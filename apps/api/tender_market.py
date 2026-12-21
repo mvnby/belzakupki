@@ -12,14 +12,13 @@ from sqlalchemy.orm import Session, joinedload
 
 from apps.api.auth import signing_secret
 from apps.api.opportunities import (
-    NativeTenderLot, TenderDetail, _delegated_files, _document_links, _safe_source_url, _saved_lots_summary, _scoped_tender,
+    NativeTenderLot, TenderDetail, _safe_source_url, _saved_lots_summary, _scoped_tender,
     _tender_detail_response, _tender_document_response, cursor_claims, integration_tenant, utc,
 )
 from belzakupki_db.integration_scope import market_profile_ids
 from belzakupki_db.models import SearchProfile, Tender, TenderMatch, TenderSource
 from belzakupki_db.session import get_session
 from worker.sources.canonical import tender_canonical_url
-from worker.sources.originals import original_url
 from worker.source_health import market_health
 
 router = APIRouter(prefix="/api/v1/tender-market", tags=["Tender Market"])
@@ -161,24 +160,6 @@ def _market_tender(source_code: str, external_id: str, tenant_id: int, session: 
     return tender
 
 
-def _goszakupki_mirror(tender: Tender, session: Session) -> Tender | None:
-    url = original_url("gias_by", tender.url, tender.external_id, tender.raw_data or {})
-    if url is None or not url.startswith("https://goszakupki.by/"):
-        return None
-    external_id = url.rsplit("/", 1)[-1]
-    source = session.scalar(select(TenderSource).where(TenderSource.code == "goszakupki_by"))
-    if source is not None and not source.is_active:
-        return None
-    if source is not None:
-        saved = session.scalar(select(Tender).where(Tender.source_id == source.id, Tender.external_id == external_id))
-        if saved is not None and tender_canonical_url(source.code, saved.url, saved.raw_data or {}) == url:
-            return saved
-    # Only a verified GIAS pointer can cause a read-through. This transient
-    # publication is used solely by the bounded, same-host document reader.
-    source = TenderSource(code="goszakupki_by", name="Госзакупки", base_url="https://goszakupki.by")
-    return Tender(source=source, external_id=external_id, title=tender.title, url=url, raw_data={})
-
-
 @router.get("/tenders/{source_code}/{external_id}", response_model=MarketTenderDetail, operation_id="get_tender_market_detail")
 def detail(
     source_code: str, external_id: str,
@@ -189,11 +170,6 @@ def detail(
     data = _tender_detail_response(tender, session, include_customer=False)
     result = MarketTenderDetail(**data.model_dump())
     result.documents_source_url = result.documents_source_url or tender.url
-    if source_code == "gias_by" and not result.documents:
-        mirror = _goszakupki_mirror(tender, session)
-        if mirror is not None:
-            result.documents, result.document_inventory_complete = _document_links(mirror, session, include_text=False)
-            result.documents_source_url = mirror.url
     return result
 
 
@@ -204,7 +180,4 @@ def original(
 ) -> StreamingResponse:
     """Read one original referenced by an authorized market publication."""
     tender = _market_tender(source_code, external_id, tenant_id, session)
-    if (source_code == "gias_by" and not _document_links(tender, session, include_text=False)[0]
-            and not _delegated_files(tender, session)[0]):
-        tender = _goszakupki_mirror(tender, session) or tender
     return _tender_document_response(tender, document_id, session)

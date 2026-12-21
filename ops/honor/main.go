@@ -1,5 +1,5 @@
 // The Windows service accepts only HTTPS tunnels to two public procurement sites.
-// The Linux process forwards the worker's byte stream through local tailscaled.
+// The Linux process forwards the approved Docker clients' byte streams through local tailscaled.
 package main
 
 import (
@@ -97,8 +97,8 @@ func (cfg settings) handle(parent context.Context, c net.Conn) {
 	remote := c.RemoteAddr().(*net.TCPAddr).AddrPort().Addr()
 	c.SetDeadline(time.Now().Add(10 * time.Second))
 	if cfg.relay {
-		ips, err := net.DefaultResolver.LookupNetIP(ctx, "ip4", "belzakupki-worker-1.")
-		if err != nil || len(ips) != 1 || ips[0].Unmap() != remote {
+		input := relayInput(ctx, c, remote, net.DefaultResolver.LookupNetIP)
+		if input == nil {
 			return
 		}
 		upstream, err := viaTailscale(ctx, cfg.honor)
@@ -107,13 +107,41 @@ func (cfg settings) handle(parent context.Context, c net.Conn) {
 			return
 		}
 		defer upstream.Close()
-		bridge(c, upstream, c)
+		bridge(c, upstream, input)
 		return
 	}
 	if remote != cfg.peer {
 		return
 	}
 	serveConnect(ctx, c, dialPublic)
+}
+
+// Resolve every connection. Block unknown or ambiguous identities before
+// contacting the Windows proxy. Only the worker may also request IceTrade.
+func relayInput(ctx context.Context, c net.Conn, remote netip.Addr,
+	resolve func(context.Context, string, string) ([]netip.Addr, error)) io.Reader {
+	matches := func(name string) bool {
+		ips, err := resolve(ctx, "ip4", name)
+		return err == nil && len(ips) == 1 && ips[0].Unmap() == remote
+	}
+	worker := matches("belzakupki-worker-1.")
+	api := matches("belzakupki-api-1.")
+	if worker == api {
+		return nil
+	}
+	if worker {
+		return c
+	}
+	// Preserve the CONNECT request byte-for-byte, including buffered headers.
+	// HONOR still validates the entire request and resolves the public host.
+	reader := bufio.NewReaderSize(c, 8192)
+	const request = "CONNECT goszakupki.by:443 HTTP/1.1\r\n"
+	line, err := reader.ReadSlice('\n')
+	if err != nil || string(line) != request {
+		io.WriteString(c, "HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
+		return nil
+	}
+	return io.MultiReader(strings.NewReader(request), reader)
 }
 
 func viaTailscale(ctx context.Context, ip netip.Addr) (net.Conn, error) {

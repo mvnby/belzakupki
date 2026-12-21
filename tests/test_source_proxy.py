@@ -131,3 +131,46 @@ def test_ai_attachment_download_uses_source_proxy(monkeypatch, routed, source, c
 
     assert routed == [route] * (2 if source is gos else 1)
     assert "downloaded document" in analyze.call_args.kwargs["documents_text"]
+
+
+@pytest.mark.parametrize("body, mime", [
+    (b"", "application/pdf"),
+    (b"<html><form>Sign in</form></html>", "application/octet-stream"),
+    (b"Access denied", "text/plain"),
+    (b"<div>Login required</div>", "text/html; charset=utf-8"),
+    (b"<div>Login required</div>", "application/xhtml+xml"),
+])
+def test_api_rejects_empty_or_login_page_as_attachment(monkeypatch, routed, body, mime):
+    from fastapi import HTTPException
+    from apps.api.opportunities import _download_document
+
+    def upstream(transport, request):
+        assert transport._pool._proxy_url.host == b"honor-proxy"
+        return httpx.Response(200, headers={"Content-Type": mime}, content=body if request.url.path == "/download" else b"home")
+
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", upstream)
+    with pytest.raises(HTTPException) as exc:
+        next(_download_document("goszakupki_by", gos.BASE_URL + "/download", gos.BASE_URL))
+    assert exc.value.status_code == 502
+
+
+def test_api_public_inventory_and_uncached_download_use_honor(monkeypatch, routed):
+    from apps.api.goszakupki_document_inventory import refresh_inventory
+    from apps.api.opportunities import _download_document
+
+    def upstream(transport, request):
+        routed.append((request.url.host, transport._pool._proxy_url.host))
+        if "/view/" in request.url.path:
+            data = b'<a href="/request/get-file/456721?c=detail&amp;f=123">file.pdf</a>'
+        elif "/get-file/" in request.url.path:
+            data = b"%PDF-1.7 original"
+        else:
+            data = b"home"
+        return httpx.Response(200, stream=httpx.ByteStream(data))
+
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", upstream)
+    inventory = refresh_inventory(gos.BASE_URL + "/request/view/456721")
+    assert inventory and inventory.complete
+    url = inventory.attachments[0]["url"]
+    assert b"".join(_download_document("goszakupki_by", url, gos.BASE_URL)) == b"%PDF-1.7 original"
+    assert routed == [("goszakupki.by", b"honor-proxy")] * 4

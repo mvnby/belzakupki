@@ -339,7 +339,12 @@ def enrich_tender_if_needed(
             raw_data = dict(tender.raw_data or {})
             if source_code == SOURCE_CODE:
                 # A partially rendered page must not destroy the last complete snapshot.
+                confirmed_empty = details.get("original_inventory_complete") is True and details.get("attachments") == []
                 details = retain_details(source_code, {**details, "url": tender.url}, raw_data)
+                if confirmed_empty:
+                    # An earlier file index conflicts with the empty page.
+                    # Keep those links but do not claim a complete inventory.
+                    details["original_inventory_complete"] = not details.get("attachments")
             raw_data.update(details)
             tender.raw_data = preserve_canonical_reference(source_code, raw_data, tender.raw_data)
             session.add(tender)

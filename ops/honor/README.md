@@ -5,15 +5,17 @@ to empty. The deployment uses the existing Docker network and a dedicated
 userspace Tailscale node. There are no published Docker ports, host networking,
 TUN devices or host route changes.
 
-    belzakupki-worker-1 → honor-proxy:3128 → tailscaled on loopback
+    belzakupki-worker-1 or belzakupki-api-1 → honor-proxy:3128 → tailscaled on loopback
         → Windows service on the HONOR Tailscale IPv4:3128 → procurement site
 
-The relay checks the worker's Docker address on each connection. The Windows
+The relay checks each client against a single Docker DNS address on every
+connection. Only the worker gets both destinations. The API must start
+with an exact CONNECT to goszakupki.by:443. The Windows
 service accepts only the configured BY node and checks the requested CONNECT
 authority. Only goszakupki.by and icetrade.by on port 443 are accepted. It
 rejects non-public IPv4 answers and dials the checked numeric address. TLS stays
-between the worker and the website. CONNECT does not inspect the encrypted
-Host header or SNI. Only the trusted worker should use this relay. HTTPX
+between the HTTP client and the website. CONNECT does not inspect the encrypted
+Host header or SNI. Only the worker and API should use this relay. HTTPX
 revalidates each origin on redirects. A different host, including a subdomain,
 fails closed. There is no automatic switch to direct access after a refusal.
 
@@ -54,8 +56,8 @@ docker compose ps
 ```
 
 Recreate the relay whenever replacing the tailnet container so it shares the
-current network namespace. The relay uses Docker DNS for belzakupki-worker-1.
-Check this name after any project rename or change in replica count.
+current network namespace. The relay uses Docker DNS for belzakupki-worker-1
+and belzakupki-api-1. Check both names after any project rename or change in replica count.
 
 ## HONOR
 
@@ -80,16 +82,19 @@ its own logs. The service manager attempts three restarts after failures.
 
 Set GOSZAKUPKI_PROXY or ICETRADE_PROXY to http://honor-proxy:3128 in the
 application environment only after checking that source. Follow the main
-deployment guide for the reviewed release. Only the worker gets these settings.
-This covers listings, details, results and worker downloads. Uncached API
-downloads still use the API's own network path. Other sites are unaffected.
+deployment guide for the reviewed release. Deploy the relay first. Both
+worker and API receive the Goszakupki route. The API uses it for exact
+procedure details and uncached original downloads, including verified GIAS
+references. It never receives the IceTrade route. API and worker share
+source cooldowns. No change to the Windows installation is required.
 
 Check the worker's source status and Redis cooldown before a live test. Allow
 only the normal unfiltered search to claim a recovery probe. Never delete the
 pause or lease. A positive check requires a valid TLS chain and a non-empty
 parsed result with external IDs. A TCP connection or status 200 alone does
 not establish this. A CONNECT to example.invalid:443 from the worker must
-return 403. Other containers must fail before forwarding. Check the Windows
+return 403. The API must also get 403 for icetrade.by:443. Other containers
+must fail before forwarding. Check the Windows
 listener and the confirmed BY address while testing.
 
 ## Rollback

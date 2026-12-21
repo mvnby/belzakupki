@@ -18,6 +18,7 @@ services:
       LOG_LEVEL: info
       DATABASE_URL: postgresql+psycopg://belzakupki:belzakupki@db:5432/belzakupki
       REDIS_URL: redis://redis:6379/0
+      GOSZAKUPKI_PROXY: "${GOSZAKUPKI_PROXY:-}"
       TELEGRAM_BOT_TOKEN: "${TELEGRAM_BOT_TOKEN}"
       TELEGRAM_CHAT_ID: "${TELEGRAM_CHAT_ID}"
       WORKER_NOTIFICATIONS_ENABLED: "${WORKER_NOTIFICATIONS_ENABLED:-true}"

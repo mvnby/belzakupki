@@ -18,7 +18,7 @@ import tempfile
 import time
 from typing import BinaryIO
 
-from worker.source_guard import _verification_page
+from worker.source_guard import invalid_document_prefix
 
 _MAX_DOCUMENT_BYTES = 25 * 1024**2
 _MAX_CACHE_BYTES = 512 * 1024**2
@@ -28,7 +28,6 @@ _TTL_SECONDS = 31 * 86400
 _CHUNK_BYTES = 64 * 1024
 _PREFIX_BYTES = 8192
 _ENTRY = re.compile(r"[0-9a-f]{64}-[0-9a-f]{64}\.bin")
-_HTML = re.compile(rb"<(?:!doctype\s+html|html|head|body|title|script|form)\b", re.I)
 
 
 def _directory() -> Path | None:
@@ -152,9 +151,7 @@ def store_document(canonical_url: str, document_id: str, chunks: Iterable[bytes]
             except OSError:
                 return False
 
-        sample = bytes(prefix).replace(b"\x00", b"")
-        if (not size or _HTML.search(sample) or _verification_page(sample)
-                or re.match(rb"\s*(?:403\s+)?(?:forbidden|access denied|verification required)\b", sample, re.I)):
+        if not size or invalid_document_prefix(bytes(prefix)):
             return False
         try:
             os.fsync(fd)

@@ -40,6 +40,16 @@ def _verification_page(prefix: bytes) -> bool:
     )
 
 
+_HTML = re.compile(rb"<(?:!doctype\s+html|html|head|body|title|script|form)\b", re.I)
+
+
+def invalid_document_prefix(prefix: bytes) -> bool:
+    """Reject the same login and denial pages for cached and on-demand files."""
+    sample = prefix[:8192].replace(b"\x00", b"")
+    return bool(_HTML.search(sample) or _verification_page(sample)
+                or re.match(rb"\s*(?:403\s+)?(?:forbidden|access denied|verification required)\b", sample, re.I))
+
+
 class SourceGuard:
     def __init__(self, source: str):
         self.source = source
