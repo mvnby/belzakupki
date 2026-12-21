@@ -27,7 +27,7 @@ from worker.ingest import (
 )
 from worker.resource_limits import positive_int_env
 from worker.results_progress import (
-    read_results_progress, save_results_progress, RESULTS_SCAN_INTERVAL_SECONDS,
+    read_results_progress, save_results_progress, RESULTS_SCAN_INTERVAL_SECONDS, RESULTS_CHUNK_INTERVAL_SECONDS,
 )
 from worker.routing import (
     get_pending_routing_max_id,
@@ -272,6 +272,7 @@ def run_results_check_task_job() -> None:
                         "next_scan_at": int(time.time()) + RESULTS_SCAN_INTERVAL_SECONDS}
         else:
             progress["after_id"] = batch.last_selected_id
+            progress["next_scan_at"] = int(time.time()) + RESULTS_CHUNK_INTERVAL_SECONDS
         save_results_progress(redis, progress)
 
 def run_ingest_task_job(tenant_id: int | None = None) -> None:

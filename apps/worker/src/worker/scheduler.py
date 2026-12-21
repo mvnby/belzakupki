@@ -138,9 +138,8 @@ def run_scheduler(*, redis: Redis | None = None) -> None:
                     )
                     # ``last_run_at`` is intentionally untouched here. The RQ
                     # job stamps it only after the complete pipeline succeeds.
-            # Maintenance goes behind fresh collection and profile work. An
-            # unfinished scan continues on each poll instead of monopolizing
-            # one worker job or waiting an hour between every small chunk.
+            # Maintenance goes behind fresh collection and profile work.
+            # The durable next_scan_at also spaces chunks within each pass.
             if results_check_due(connection, now_ts):
                 enqueue_scheduled_job(
                     queue,

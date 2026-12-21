@@ -3,8 +3,9 @@ from __future__ import annotations
 
 import json
 
-RESULTS_PROGRESS_KEY = "belzakupki:results-check:progress:v1"
+RESULTS_PROGRESS_KEY = "belzakupki:results-check:progress:v2"
 RESULTS_SCAN_INTERVAL_SECONDS = 3600
+RESULTS_CHUNK_INTERVAL_SECONDS = 300
 
 
 def read_results_progress(redis) -> dict:

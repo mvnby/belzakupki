@@ -100,8 +100,9 @@ incident state and delivery queue in /var/lib/source-watch.
   minutes. Missing snapshots preserve active incidents. Restoring telemetry
   by itself does not prove that collection resumed.
 - At page 30 of the 60-page Goszakupki limit, report possible delays once.
-  A reset announces a new cycle. The previous scan may have hit its limit.
-  Check worker logs for "scan lost overlap" before assuming complete coverage.
+  If the 60-page cap is reached without finding the previous boundary,
+  the committed feed timestamp last_gap triggers a separate warning once.
+  A reset alone does not establish that the previous scan was complete.
 - Pending notices retry in order, one per minute. Beyond 32 events a current
   summary replaces the backlog. A lost acknowledgement can cause duplicates.
   Both timers require BY to be running.

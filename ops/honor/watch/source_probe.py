@@ -24,13 +24,15 @@ end
 local function read_page()
     local cursor = redis.call('GET',KEYS[#KEYS])
     if cursor then
-        for _,value in pairs(cjson.decode(cursor).queries) do
-            return tonumber(value.page or 1)
+        local parsed = cjson.decode(cursor)
+        for _,value in pairs(parsed.queries) do
+            return tonumber(value.page or 1), tonumber(parsed.last_gap)
         end
     end
 end
-local ok, page = pcall(read_page)
+local ok, page, last_gap = pcall(read_page)
 table.insert(result, ok and page or 0)
+table.insert(result, ok and last_gap or 0)
 return result
 """
 
@@ -45,12 +47,15 @@ def snapshot():
         if len(raw) > 2048:
             return None
         rows = json.loads(raw)
-        if not isinstance(rows, list) or len(rows) != len(SOURCES) + 1:
+        if not isinstance(rows, list) or len(rows) != len(SOURCES) + 2:
             return None
+        gap = rows.pop()
+        if type(gap) is not int or gap < 0:
+            gap = 0
         page = rows.pop()
         if type(page) is not int or not 0 <= page <= 60:
             page = 0
-        return dict(zip(SOURCES, rows), page=page)
+        return dict(zip(SOURCES, rows), page=page, last_gap=gap)
     except (OSError, ValueError, subprocess.SubprocessError):
         return None
 

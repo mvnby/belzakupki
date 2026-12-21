@@ -86,6 +86,12 @@ def observe(state, data, now):
     if restored:
         enqueue(state, dict(kind="visible", at=now, names=restored))
 
+    gap = data.get("last_gap", 0) if data else 0
+    if state.get("last_gap", 0) < gap <= now + 5:
+        state["last_gap"] = gap
+        state.pop("deep", None)
+        enqueue(state, dict(kind="gap", at=gap))
+
     # A deep offset is a risk, not proof of missing tenders. When the scan
     # rolls over it may have hit its depth cap. Do not promise full recovery.
     if data and "goszakupki_by" not in missing and "goszakupki_by" not in open_sites:
@@ -112,6 +118,10 @@ def message(event):
     elif kind == "visible":
         names = ", ".join(NAMES[s] for s in event["names"])
         text = f"ℹ️ Состояние площадок снова доступно для проверки\n{names}"
+    elif kind == "gap":
+        text = ("🔴 Госзакупки · возможен пропуск объявлений\n"
+                "За 60 страниц сборщик не нашёл границу предыдущего обхода. "
+                "Проверьте нужные закупки по другим источникам.")
     elif kind == "deep":
         text = ("🟠 Госзакупки · общий список ещё не дочитан\n"
                 f"Продолжение со страницы {event['page']}. Часть закупок может прийти с задержкой.")

@@ -4,6 +4,7 @@ from __future__ import annotations
 from collections import deque
 from hashlib import sha256
 import json
+import time
 
 from loguru import logger
 
@@ -19,8 +20,44 @@ GOSZAKUPKI_PROFILE_LIMIT = 3 * PAGE_SIZE
 _MAX_DEPTH = 60
 
 
+def _refresh_goszakupki_head(state, read_page, limit):
+    """Cover new arrivals without dropping the boundary of an unfinished scan."""
+    # Reserve room for the previous page and forward motion. A short cursor
+    # will reach the rest of the prefix in the ordinary pagination loop.
+    resume = max(2, state["page"] - 1)
+    count = min(3, max(1, limit // PAGE_SIZE - 2), resume - 1)
+    previous = set(state["head"])
+    pages = []
+    matches = set()
+    first = None
+    last = None
+    for page in range(1, count + 1):
+        rows, more = read_page(None, page)
+        if len(rows) > PAGE_SIZE:
+            raise RuntimeError("Unexpected Goszakupki page size")
+        ids = [row["external_id"] for row in rows]
+        if ids and ids == last:
+            raise RuntimeError("Goszakupki pagination returned the same page twice")
+        if page == 1:
+            first = ids
+        last = ids
+        pages.append(rows)
+        matches.update(previous.intersection(ids))
+        if not more or (previous and len(matches) >= min(3, len(previous))):
+            state["head"] = first
+            return pages, more
+
+    # Keep the original head as the next pass's target. The gap may still
+    # be filled after the older tail closes, so this is not a depth loss.
+    if count + 1 < resume:
+        logger.warning("Goszakupki scan fresh gap after {} pages; coverage incomplete", count)
+    return pages, True
+
+
 class OffsetScan:
     """One scheduled job. The caller saves progress only after the DB commit."""
+
+    prioritize_fresh = False
 
     def __init__(self, redis, *, key: str, label: str):
         self.redis = redis
@@ -51,23 +88,27 @@ class OffsetScan:
         # At most two extra requests beyond the usual first page of each
         # profile term. For the global feed, six pages cover a half-hour burst.
         budget = len(queries) + 2 if queries != [None] else FEED_SCAN_LIMIT // PAGE_SIZE
-        # Do not starve fresh notices while draining a large gap. Keep the
-        # original head until the old boundary has actually been reached.
+        fresh_feed = self.prioritize_fresh and queries == [None]
+        last_gap = previous.get("last_gap") if fresh_feed else None
         if (queries == [None] and states[keys[0]].get("page", 1) > 1
                 and limit >= 2 * PAGE_SIZE):
-            rows, more = read_page(None, 1)
-            if len(rows) > PAGE_SIZE:
-                raise RuntimeError(f"Unexpected {self.label} page size")
-            pages.append(rows)
-            budget -= 1
-            seen.update(row["external_id"] for row in rows)
+            if fresh_feed:
+                pages, more = _refresh_goszakupki_head(states[keys[0]], read_page, limit)
+            else:
+                rows, more = read_page(None, 1)
+                if len(rows) > PAGE_SIZE:
+                    raise RuntimeError(f"Unexpected {self.label} page size")
+                pages.append(rows)
+            budget -= len(pages)
+            seen.update(row["external_id"] for rows in pages for row in rows)
             if not more:
-                states[keys[0]] = {"anchor": list(seen)}
+                states[keys[0]] = {"anchor": states[keys[0]]["head"] if fresh_feed else list(seen)}
                 queue.clear()
 
         # A deletion before the saved offset shifts unseen notices back.
         # Overlap one full page when resuming the unfiltered feed.
-        if queries == [None] and queue and states[keys[0]].get("page", 1) > 2 and budget > 1:
+        if (queries == [None] and queue and states[keys[0]].get("page", 1) > 2 and budget > 1
+                and (not fresh_feed or len(seen) + 2 * PAGE_SIZE <= limit)):
             states[keys[0]]["page"] -= 1
         start = 0
         last_page = {}
@@ -104,10 +145,14 @@ class OffsetScan:
             else:
                 if has_next and not reached and anchor:
                     logger.warning("{} scan lost overlap after {} pages; coverage incomplete", self.label, page)
+                    if fresh_feed:
+                        last_gap = int(time.time())
                 states[key] = {"anchor": head}
         if queue:
             logger.info("{} scan deferred {} searches to the next job", self.label, len(queue))
         self.progress = {"queries": states, "next": start}
+        if last_gap is not None:
+            self.progress["last_gap"] = last_gap
         return select_search_results(pages, limit, balanced=balanced)
 
 
@@ -120,6 +165,7 @@ class GoszakupkiScan(OffsetScan):
         )
         key = f"belzakupki:goszakupki:scan:v1:{int(market_only)}:{scope}"
         super().__init__(redis, key=key, label="Goszakupki")
+        self.prioritize_fresh = profiles is None
 
     def seed_feed(self, recent_rows) -> None:
         """Only an unfiltered feed has an explicit null search in its saved evidence."""
