@@ -448,6 +448,17 @@ def attachments_from_page(soup: BeautifulSoup, tender_url: str) -> list[dict[str
     return attachments
 
 
+def explicitly_empty_inventory(soup: BeautifulSoup) -> bool:
+    """An empty parse, login page or lot table is not proof of zero files."""
+    for node in soup.select("td, p, li, div, span"):
+        if node.string and re.fullmatch(
+            r"(?:прикрепл[её]нные )?(?:документы|файлы|вложения) отсутствуют[.]?",
+            normalize_html_text(node.string), re.I,
+        ):
+            return True
+    return False
+
+
 def fetch_tender_attachments(
     tender_url: str, *, verify_ssl: bool | None = None, timeout: float = 15, max_page_bytes: int | None = None,
 ) -> list[dict[str, str]]:
@@ -666,7 +677,11 @@ def fetch_tender_details(
 
 def details_with_files(html: str, tender_url: str) -> dict[str, Any]:
     soup = BeautifulSoup(html, "html.parser")
-    return {**parse_tender_details_html(soup), "attachments": attachments_from_page(soup, tender_url)}
+    attachments = attachments_from_page(soup, tender_url)
+    details = {**parse_tender_details_html(soup), "attachments": attachments}
+    if not attachments and explicitly_empty_inventory(soup):
+        details["original_inventory_complete"] = True
+    return details
 
 
 def parse_tender_result_html(html: str) -> dict[str, Any] | None:

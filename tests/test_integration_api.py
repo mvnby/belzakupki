@@ -639,7 +639,7 @@ def test_source_denial_before_stream_returns_503(monkeypatch):
 
     denied = Mock(side_effect=SourceBlocked())
     monkeypatch.setattr(opportunities, "_document_links", lambda *args, **kwargs: (
-        [SimpleNamespace(id="1", name="spec.pdf", source_url="https://goszakupki.by/file")], True,
+        [SimpleNamespace(id="1", name="spec.pdf", source_url="https://goszakupki.by/file")], True, None,
     ))
     monkeypatch.setattr(opportunities.guard_for("goszakupki_by"), "ensure_available", denied)
     source = SimpleNamespace(code="goszakupki_by", base_url="https://goszakupki.by")
@@ -669,6 +669,7 @@ def test_recovered_gias_cached_download_requires_current_scope_and_procedure(int
                         "links": [{"name": "TZ.pdf", "link": file}, {"name": "x", "link": "https://evil.test"}]}}
     session.commit()
     assert store_document(origin, doc, [b"%PDF-1.6"])
+    monkeypatch.setattr("apps.api.opportunities.refresh_inventory", Mock(return_value=None))
     monkeypatch.setattr("apps.api.opportunities._download_document", Mock(side_effect=AssertionError))
     base = "/api/v1/" + ("tender-market/" if market else "") + "tenders/gias_by/"
     endpoint = base + "123"
@@ -684,7 +685,8 @@ def test_recovered_gias_cached_download_requires_current_scope_and_procedure(int
     assert client.get(endpoint + path, headers=headers).status_code == 404
 
 
-def test_native_inventory_rejects_another_kind_with_the_same_id(integration):
+def test_native_inventory_rejects_another_kind_with_the_same_id(integration, monkeypatch):
+    monkeypatch.setattr("apps.api.opportunities.refresh_inventory", Mock(return_value=None))
     client, session, matches, headers = integration
     tender = matches[0].tender
     tender.source.code, tender.source.base_url = "goszakupki_by", "https://goszakupki.by"
@@ -697,3 +699,154 @@ def test_native_inventory_rejects_another_kind_with_the_same_id(integration):
     data = client.get("/api/v1/tenders/goszakupki_by/456", headers=headers).json()
     assert [row["name"] for row in data["documents"]] == ["spec.pdf"]
     assert not data["document_inventory_complete"]
+
+
+def _first_tender(client, headers):
+    return client.get("/api/v1/opportunities", headers=headers).json()["items"][0]["tender"]
+
+
+def test_feed_distinguishes_confirmed_zero_unknown_and_partial_without_network(integration, monkeypatch):
+    from worker.sources.goszakupki_by import details_with_files
+
+    client, session, _, headers = integration
+    tender = _goszakupki_tender(integration)
+    no_read = Mock(side_effect=AssertionError("list endpoint must not read the upstream"))
+    monkeypatch.setattr("apps.api.opportunities.refresh_inventory", no_read)
+    monkeypatch.setattr("apps.api.opportunities._download_document", no_read)
+    file = "https://goszakupki.by/request/get-file/3783338?c=detail&f=1&download=1"
+    good = {"name": "ТЗ.pdf", "url": file}
+    wrong = {"name": "Other.pdf", "url": file.replace("request", "auction")}
+    cases = [
+        ({}, None, False),
+        (details_with_files("<p>Войдите</p>", tender.url), None, False),
+        (details_with_files("<p>Документы отсутствуют.</p>", tender.url), 0, True),
+        ({"attachments": [good, wrong]}, 1, False),
+        ({"attachments": [good, good]}, 1, True),
+        ({"attachments": [good], "original_inventory_complete": False}, 1, False),
+        ({"attachments": [wrong], "original_inventory_complete": True}, None, False),
+        ({"attachments": [good], "canonical_reference_conflict": True}, None, False),
+    ]
+    for raw, count, complete in cases:
+        tender.raw_data = raw
+        session.commit()
+        item = _first_tender(client, headers)
+        assert item["document_count"] == count
+        assert item["document_inventory_complete"] is complete
+        assert "documents" not in item and "attachments" not in item
+    no_read.assert_not_called()
+
+
+@pytest.mark.parametrize("market", [False, True])
+@pytest.mark.parametrize("delegated", [False, True])
+def test_refresh_partial_inventory_and_download_new_link(integration, monkeypatch, market, delegated):
+    from apps.api import goszakupki_document_inventory as inventory
+
+    client, session, matches, headers = integration
+    tender = _goszakupki_tender(integration)
+    origin = tender.url
+    first = origin.replace("/view/", "/get-file/") + "?c=detail&f=1&download=1"
+    second = first.replace("f=1", "f=2")
+    saved = {"attachments": [{"name": "Old.pdf", "url": first}], "original_inventory_complete": False}
+    if delegated:
+        tender.source.code, tender.source.base_url = "gias_by", "https://gias.by"
+        tender.url, tender.external_id = "https://gias.by/gias/#/purchase/current/123", "123"
+        saved["raw_data"] = {"purchaseGiasId": "123", "auctionUrl": origin}
+    tender.raw_data = saved
+    session.add(TenderDocument(tender_id=tender.id, file_name="New.pdf", content="stale text"))
+    session.commit()
+    if market:
+        monkeypatch.setenv("INTEGRATION_MARKET_PROFILE_IDS", str(matches[0].profile_id))
+    fetch = Mock(return_value=f'<a href="{first}">Renamed.pdf</a><a href="{second}">New.pdf</a>')
+    download = Mock(return_value=iter([b"new file"]))
+    monkeypatch.setattr(inventory, "_cache", OrderedDict())
+    monkeypatch.setattr(inventory, "fetch_tender_html", fetch)
+    monkeypatch.setattr("apps.api.opportunities._download_document", download)
+    if not market:
+        item = _first_tender(client, headers)
+        assert item["document_count"] == 1 and not item["document_inventory_complete"]
+        fetch.assert_not_called()
+    route = "/api/v1/" + ("tender-market/" if market else "") + "tenders/"
+    endpoint = route + tender.source.code + "/" + tender.external_id
+    assert client.get(endpoint).status_code == 401
+    fetch.assert_not_called()
+    detail = client.get(endpoint, headers=headers).json()
+    assert detail["document_inventory_complete"]
+    assert [doc["name"] for doc in detail["documents"]] == ["Old.pdf", "New.pdf"]
+    new = detail["documents"][1]
+    assert new["extracted_text"] is None
+    download.assert_not_called()
+    path = endpoint + "/documents/" + new["id"]
+    assert client.get(path, headers=headers).content == b"new file"
+    fetch.assert_called_once_with(origin, timeout=3, max_page_bytes=2 * 1024 * 1024)
+    download.assert_called_once_with("goszakupki_by", second, "https://goszakupki.by")
+    assert client.get(path + "bad", headers=headers).status_code == 404
+    session.refresh(tender)
+    assert tender.raw_data == saved
+    if delegated:
+        assert detail["documents_source_url"] == origin
+        assert client.get(route + "goszakupki_by/3783338", headers=headers).status_code == 404
+        tender.raw_data = {**saved, "canonical_reference_conflict": True}
+        session.commit()
+        assert client.get(path, headers=headers).status_code == 404
+        assert not client.get(endpoint, headers=headers).json()["documents"]
+        download.assert_called_once()
+
+
+def test_gias_detail_recovers_exact_saved_original_without_cross_scope_text(integration, monkeypatch):
+    client, session, matches, headers = integration
+    tender = matches[0].tender
+    tender.source.code, tender.source.base_url = "gias_by", "https://gias.by"
+    tender.url, tender.external_id = "https://gias.by/gias/#/purchase/current/123", "123"
+    origin = "https://goszakupki.by/auction/view/123"
+    file = origin.replace("/view/", "/get-file/") + "?c=detail&f=2&download=1"
+    tender.raw_data = {"raw_data": {"purchaseGiasId": "123", "auctionUrl": origin}}
+    source = TenderSource(code="goszakupki_by", name="GOS", base_url="https://goszakupki.by")
+    mirror = Tender(source=source, external_id="123", title="Original", url=origin,
+                    raw_data={"attachments": [{"name": "spec.pdf", "url": file}]})
+    session.add(mirror)
+    session.flush()
+    session.add(TenderDocument(tender_id=mirror.id, file_name="spec.pdf", content="private text"))
+    session.commit()
+    monkeypatch.setattr("apps.api.opportunities.refresh_inventory", Mock(side_effect=AssertionError))
+    endpoint = "/api/v1/tenders/gias_by/123"
+    data = client.get(endpoint, headers=headers).json()
+    doc, = data["documents"]
+    assert data["document_inventory_complete"] and data["documents_source_url"] == origin
+    assert doc["source_url"] == file and doc["extracted_text"] is None
+    source.is_active = False
+    session.commit()
+    assert not client.get(endpoint, headers=headers).json()["documents"]
+    assert client.get(endpoint + "/documents/" + doc["id"], headers=headers).status_code == 404
+
+
+def test_explicit_empty_page_does_not_confirm_stale_links(integration, monkeypatch):
+    from worker.ingest import enrich_tender_if_needed
+    from worker.sources import goszakupki_by
+
+    client, session, _, headers = integration
+    tender = _goszakupki_tender(integration)
+    tender.raw_data = {
+        "url": tender.url,
+        "attachments": [{"name": "Old.pdf", "url": "https://goszakupki.by/get-file/old.pdf"}],
+        "original_inventory_complete": True,
+    }
+    monkeypatch.setattr(goszakupki_by, "fetch_tender_html", Mock(return_value="<p>Файлы отсутствуют</p>"))
+    enrich_tender_if_needed(session, tender, True, 0, "goszakupki_by")
+    session.commit()
+    item = _first_tender(client, headers)
+    assert item["document_count"] == 1 and not item["document_inventory_complete"]
+
+
+def test_empty_gias_lookup_does_not_claim_a_delegated_inventory(integration, monkeypatch):
+    client, session, matches, headers = integration
+    tender = matches[0].tender
+    tender.source.code, tender.source.base_url = "gias_by", "https://gias.by"
+    tender.url, tender.external_id = "https://gias.by/gias/#/purchase/current/123", "123"
+    tender.raw_data = {"raw_data": {
+        "purchaseGiasId": "123", "auctionUrl": "https://goszakupki.by/auction/view/123",
+    }}
+    session.commit()
+    monkeypatch.setattr("apps.api.opportunities.refresh_inventory", Mock(return_value=None))
+    data = client.get("/api/v1/tenders/gias_by/123", headers=headers).json()
+    assert data["documents"] == [] and data["documents_source_url"] is None
+    assert data["document_inventory_complete"] is False

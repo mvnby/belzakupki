@@ -272,8 +272,19 @@ The previous version ignores the new JSON fields and volume.
 The worker reads `GOSZAKUPKI_PROXY` and `ICETRADE_PROXY` independently.
 Empty values preserve direct production routing. Connect and test the
 [private relay](../ops/honor/README.md) before enabling either setting.
-Do not set a process-wide HTTP proxy. Uncached document reads by the API
-remain on its existing connection. Keep shared source cooldowns intact.
+Deploy the relay with separate API and worker permissions before the application.
+The API uses the same Goszakupki proxy for inventory lookups and original
+downloads on cache misses, including exact public references from GIAS. The
+worker retains the only IceTrade route. Do not set a process-wide HTTP proxy.
+Keep shared source cooldowns intact. Verify an authorized attachment on an
+uncached procedure and check that other containers cannot use the relay.
+
+The opportunities feed exposes `tender.document_count` and
+`tender.document_inventory_complete` from the saved inventory only. A null count
+means unknown. An incomplete positive count is a lower bound. Only a confirmed
+empty inventory is shown as zero. Neither feed listing nor counting downloads
+originals. The scoped detail endpoint can refresh a missing or incomplete
+inventory. Download IDs belong to that authorized publication.
 
 ## Weekly database retention
 

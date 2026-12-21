@@ -109,3 +109,79 @@ func TestOnlyAssignedPeerCanUseWindowsHandler(t *testing.T) {
 		t.Fatal("untrusted peer reached HTTP handler")
 	}
 }
+
+func TestRelayInputs(t *testing.T) {
+	worker := netip.MustParseAddr("172.18.0.4")
+	api := netip.MustParseAddr("172.18.0.5")
+	other := netip.MustParseAddr("172.18.0.7")
+	const gos = "CONNECT goszakupki.by:443 HTTP/1.1\r\nHost: goszakupki.by:443\r\n\r\n"
+	for _, test := range []struct {
+		name      string
+		remote    netip.Addr
+		request   string
+		want      string
+		ambiguous bool
+	}{
+		{"api", api, gos, "allow", false},
+		{"worker", worker, "CONNECT icetrade.by:443 HTTP/1.1\r\n", "allow", false},
+		{"api-other-site", api, "CONNECT icetrade.by:443 HTTP/1.1\r\n", "deny", false},
+		{"api-suffix", api, "CONNECT goszakupki.by.evil:443 HTTP/1.1\r\n", "deny", false},
+		{"other-container", other, gos, "close", false},
+		{"ambiguous", api, gos, "close", true},
+		{"same-address", worker, gos, "close", false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			resolve := func(_ context.Context, network, host string) ([]netip.Addr, error) {
+				if network != "ip4" {
+					t.Fatal(network)
+				}
+				switch host {
+				case "belzakupki-worker-1.":
+					return []netip.Addr{worker}, nil
+				case "belzakupki-api-1.":
+					if test.name == "same-address" {
+						return []netip.Addr{worker}, nil
+					}
+					if test.ambiguous {
+						return []netip.Addr{api, other}, nil
+					}
+					return []netip.Addr{api}, nil
+				}
+				t.Fatal(host)
+				return nil, nil
+			}
+			client, server := net.Pipe()
+			defer client.Close()
+			defer server.Close()
+			client.SetDeadline(time.Now().Add(2 * time.Second))
+			server.SetDeadline(time.Now().Add(2 * time.Second))
+			result := make(chan string, 1)
+			go func() {
+				if test.want != "close" {
+					io.WriteString(client, test.request)
+				}
+				if test.want == "deny" {
+					response, _ := bufio.NewReader(client).ReadString('\n')
+					result <- response
+					return
+				}
+				result <- ""
+			}()
+			input := relayInput(context.Background(), server, test.remote, resolve)
+			if test.want == "allow" {
+				if input == nil {
+					t.Fatal("missing tunnel")
+				}
+				got := make([]byte, len(test.request))
+				if _, err := io.ReadFull(input, got); err != nil || string(got) != test.request {
+					t.Fatalf("request changed %q %v", got, err)
+				}
+			} else if input != nil {
+				t.Fatal("unexpected access")
+			}
+			if response := <-result; test.want == "deny" && !strings.HasPrefix(response, "HTTP/1.1 403") {
+				t.Fatal(response)
+			}
+		})
+	}
+}
