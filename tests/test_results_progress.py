@@ -47,21 +47,27 @@ def test_chunks_resume_after_no_result_rows_and_restart_snapshot(progress_job, m
     tasks.run_results_check_task_job()
     assert check.call_count == 1
     assert read_results_progress(redis)['after_id'] == 5
+    assert not results_check_due(redis, 10_299)
+    tasks.run_results_check_task_job()
+    assert check.call_count == 1
+    monkeypatch.setattr(tasks.time, 'time', lambda: 10_300)
+    assert results_check_due(redis, 10_300)
     tasks.run_results_check_task_job()
     assert read_results_progress(redis)['after_id'] == 10
+    monkeypatch.setattr(tasks.time, 'time', lambda: 10_600)
     tasks.run_results_check_task_job()
-    assert read_results_progress(redis) == {'after_id': 0, 'through_id': None, 'next_scan_at': 13_600}
+    assert read_results_progress(redis) == {'after_id': 0, 'through_id': None, 'next_scan_at': 14_200}
     assert [call.kwargs['after_id'] for call in check.call_args_list] == [0, 5, 10]
     assert all(call.kwargs['through_id'] == 12 and call.kwargs['limit'] == 5 for call in check.call_args_list)
     maximum.assert_called_once()
-    assert not results_check_due(redis, 13_599)
+    assert not results_check_due(redis, 14_199)
     tasks.run_results_check_task_job()
     assert check.call_count == 3
-    monkeypatch.setattr(tasks.time, 'time', lambda: 13_600)
+    monkeypatch.setattr(tasks.time, 'time', lambda: 14_200)
     check.side_effect = [ResultsCheckBatch(0, None)]
     tasks.run_results_check_task_job()
     assert maximum.call_count == 2
-    assert read_results_progress(redis)['next_scan_at'] == 17_200
+    assert read_results_progress(redis)['next_scan_at'] == 17_800
 
 
 def test_failed_database_commit_keeps_cursor(progress_job, monkeypatch):

@@ -271,3 +271,145 @@ def test_feed_overlap_after_an_earlier_listing_is_removed(upstream):
     feed[None].pop(0)
     resumed = gos.fetch_tenders(scan=gos.GoszakupkiScan(redis, None))
     assert "121" in {row["external_id"] for row in resumed}
+
+
+def _pending_feed(redis, page=39):
+    import json
+    from hashlib import sha256
+
+    scan = gos.GoszakupkiScan(redis, None)
+    # A v1 cursor saved by an earlier release, well behind the latest listings.
+    state = {"anchor": [str(i) for i in range(851, 871)],
+             "head": [str(i) for i in range(1, 21)], "page": page, "overlap": []}
+    redis.set(scan.key, json.dumps({"queries": {sha256(b"None").hexdigest(): state}, "next": 0}))
+    return scan
+
+
+def _feed_state(scan):
+    return next(iter(scan.progress["queries"].values()))
+
+
+def test_deep_feed_prioritizes_new_pages_and_advances_despite_continuous_arrivals(upstream):
+    redis = Progress()
+    scan = _pending_feed(redis)
+    feed = {None: list(range(1, 1001))}
+    requests = serve(upstream, feed)
+    for n in range(3):
+        new = list(range(2000 + 50 * n, 2050 + 50 * n))
+        feed[None][:0] = new
+        requests.clear()
+        rows = gos.fetch_tenders(scan=scan)
+        assert [row["external_id"] for row in rows[:50]] == list(map(str, new))
+        start = 38 + 2 * n
+        assert [p for _, p in requests] == [1, 2, 3, start, start + 1, start + 2]
+        assert _feed_state(scan)["page"] == start + 3
+        assert _feed_state(scan)["anchor"][0] == "851"
+        assert _feed_state(scan)["head"][0] == str(new[0])
+        assert len(rows) == len({row["external_id"] for row in rows}) == 120
+        scan.save()
+        scan = gos.GoszakupkiScan(redis, None)
+
+
+def test_fresh_gap_keeps_old_head_until_missing_middle_can_be_read(upstream, monkeypatch):
+    from worker.sources import goszakupki_scan as scans
+
+    redis = Progress()
+    scan = _pending_feed(redis)
+    feed = {None: [*range(2000, 2080), *range(1, 1001)]}
+    requests = serve(upstream, feed)
+    warn = Mock()
+    monkeypatch.setattr(scans.logger, "warning", warn)
+    first = gos.fetch_tenders(scan=scan)
+    assert [p for _, p in requests] == [1, 2, 3, 38, 39, 40]
+    assert _feed_state(scan)["head"][0] == "1"
+    assert "last_gap" not in scan.progress
+    assert "fresh gap after 3 pages" in warn.call_args.args[0].format(*warn.call_args.args[1:])
+    # Simulate a failed commit. Nothing was persisted, so the exact batch replays.
+    scan = gos.GoszakupkiScan(redis, None)
+    assert gos.fetch_tenders(scan=scan) == first
+    scan.save()
+    collected = {row["external_id"] for row in first}
+    for _ in range(5):
+        requests.clear()
+        scan = gos.GoszakupkiScan(redis, None)
+        collected.update(row["external_id"] for row in gos.fetch_tenders(scan=scan))
+        assert len(requests) <= 6
+        assert "last_gap" not in scan.progress
+        scan.save()
+    assert {str(i) for i in range(2000, 2080)} <= collected
+    assert {str(i) for i in range(761, 851)} <= collected
+    assert _feed_state(scan)["anchor"][0] == "2000"
+
+
+def test_depth_loss_is_bounded_and_last_gap_survives_normal_scans(upstream, monkeypatch):
+    import json
+    from worker.sources import goszakupki_scan as scans
+
+    redis = Progress()
+    scan = _pending_feed(redis, page=59)
+    feed = {None: [*range(1, 800), *range(1001, 1801)]}
+    requests = serve(upstream, feed)
+    warn = Mock()
+    monkeypatch.setattr(scans.logger, "warning", warn)
+    monkeypatch.setattr(scans, "time", SimpleNamespace(time=lambda: 1780000000.75))
+    gos.fetch_tenders(scan=scan)
+    assert [p for _, p in requests] == [1, 58, 59, 60]
+    assert "page" not in _feed_state(scan)
+    assert "last_gap" not in json.loads(redis[scan.key])
+    assert "lost overlap after 60 pages" in warn.call_args.args[0].format(*warn.call_args.args[1:])
+    scan.save()
+    assert json.loads(redis[scan.key])["last_gap"] == 1780000000
+    requests.clear()
+    resumed = gos.GoszakupkiScan(redis, None)
+    gos.fetch_tenders(scan=resumed)
+    assert requests == [(None, 1)]
+    resumed.save()
+    assert json.loads(redis[scan.key])["last_gap"] == 1780000000
+    warn.assert_called_once()
+
+
+def test_failure_during_fresh_pages_cannot_advance_tail_or_head(upstream):
+    redis = Progress()
+    scan = _pending_feed(redis)
+    before = dict(redis)
+    fresh = list(range(2000, 2080))
+    upstream.side_effect = [
+        httpx.Response(200), httpx.Response(200, text=listing(fresh, 1)), httpx.Response(429),
+    ]
+    with pytest.raises(SourceBlocked):
+        gos.fetch_tenders(scan=scan)
+    scan.save()
+    assert redis == before
+    assert upstream.call_count == 3
+
+
+def test_shortened_listing_keeps_only_the_actual_first_page_as_anchor(upstream):
+    redis = Progress()
+    scan = _pending_feed(redis)
+    requests = serve(upstream, {None: list(range(2000, 2025))})
+    assert len(gos.fetch_tenders(scan=scan)) == 25
+    assert [p for _, p in requests] == [1, 2]
+    assert _feed_state(scan) == {"anchor": list(map(str, range(2000, 2020)))}
+    assert "last_gap" not in scan.progress
+
+
+def test_repeated_fresh_page_cannot_be_checkpointed(upstream):
+    redis = Progress()
+    scan = _pending_feed(redis)
+    before = dict(redis)
+    serve(upstream, {None: list(range(2000, 2020)) * 3})
+    with pytest.raises(RuntimeError, match="same page twice"):
+        gos.fetch_tenders(scan=scan)
+    scan.save()
+    assert redis == before
+
+
+def test_two_fresh_pages_leave_four_for_tail_and_never_truncate_results(upstream):
+    redis = Progress()
+    scan = _pending_feed(redis)
+    requests = serve(upstream, {None: [*range(2000, 2035), *range(1, 1001)]})
+    rows = gos.fetch_tenders(scan=scan)
+    assert [p for _, p in requests] == [1, 2, 38, 39, 40, 41]
+    assert len(rows) == 120
+    assert _feed_state(scan)["page"] == 42
+    assert _feed_state(scan)["head"][0] == "2000"

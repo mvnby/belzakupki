@@ -114,14 +114,15 @@ volume is a separate explicit migration, never an automatic deploy action.
 
 Scheduled results checks process at most `WORKER_RESULTS_JOB_BATCH_SIZE` tenders
 (default 5) per RQ job. Progress (`after_id`, frozen `through_id`, next scan time)
-lives in the persistent Redis key `belzakupki:results-check:progress:v1` without
-a TTL. The database commits before cursor advancement. A crash between commit
+lives in the persistent Redis key `belzakupki:results-check:progress:v2` without
+a TTL. The first run starts a new snapshot because the old cursor covered
+all expired tenders. Rollback retains the original v1 cursor. The database commits before cursor advancement. A crash between commit
 and Redis checkpoint can repeat the last chunk safely; completed result writes
 are idempotent, and no-result rows also advance after a committed attempt.
 
 The scheduler queues fresh ingestion and due profiles before results maintenance.
-An unfinished snapshot resumes on each scheduler poll; when it ends, a new scan
-starts after a one-hour cooldown. The deterministic unique scheduled job ID
+Chunks in an unfinished snapshot are spaced at least five minutes apart
+after successful processing. A completed pass starts a one-hour cooldown. The deterministic unique scheduled job ID
 prevents concurrent maintenance jobs. Do not enqueue the same callable under
 arbitrary IDs while a scheduled maintenance job is active.
 
@@ -130,6 +131,24 @@ requests and retries can still delay a chunk. Monitor actual chunk duration and
 upstream failures; reducing the count reduces the maximum number of slow lookups
 in a job. The old complete-snapshot drain helper remains for explicit maintenance
 use, but the scheduler no longer calls it.
+
+Only active Goszakupki and IceTrade sources have result adapters. The
+scheduled and manual result queries cover the last 14 days after submission
+closed for non-rejected matches in active non-market profiles. Accepted,
+in-work, proposal-sent and CRM-linked matches known to the collector stay
+eligible beyond the window unless already won or lost. Final tenders and
+saved outcomes are excluded. A Kitlane lead may have no reverse CRM link.
+Selection never deletes history or closes a deal.
+
+## Goszakupki coverage and comparison
+
+The global scan keeps its six-page maximum per run. While catching up, it
+checks up to three newest pages before resuming the older interval. Markers
+advance only with the committed scan. A burst can still exceed capacity.
+A missing previous boundary at the 60-page cap records `last_gap` in the
+feed cursor. Deploy the independent [source monitor](../ops/honor/watch/README.md)
+to report this case even if a later search succeeds. The [overlap report](source-overlap.md)
+compares saved references without contacting any site.
 
 ## Reviewed Goszakupki customer-field refresh
 

@@ -12,7 +12,7 @@ import httpx
 from loguru import logger
 
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy import func, select
+from sqlalchemy import and_, func, or_, select
 from sqlalchemy.orm import Session
 
 from belzakupki_db.models import SearchProfile, Tender, TenderMatch, TenderSource, TenderResult
@@ -986,21 +986,44 @@ def run_ai_analysis_for_new_matches(
     )
 
 
-def get_pending_results_max_id(session: Session) -> int | None:
-    """Return the upper ID boundary for one pending results snapshot."""
-    from datetime import datetime, timezone
-
-    completed_statuses = [
+def _pending_results(now: datetime):
+    """Use one eligibility predicate for both the snapshot and every chunk."""
+    completed_statuses = (
         "closed", "canceled", "manque", "завершен", "отменен",
         "не состоялся", "признан несостоявшимся", "отменена",
-    ]
-    stmt = (
-        select(func.max(Tender.id))
-        .outerjoin(TenderResult)
-        .where(TenderResult.id == None)
-        .where(Tender.deadline_at < datetime.now(timezone.utc))
-        .where(Tender.status.notin_(completed_statuses))
     )
+    # A decision to participate outlives the discovery window. Never infer
+    # participation solely from a broad market match or the age of a listing.
+    tracked = or_(
+        TenderMatch.status.in_((MatchStatus.ACCEPTED, MatchStatus.IN_WORK, MatchStatus.PROPOSAL_SENT)),
+        func.trim(TenderMatch.crm_deal_id) != "",
+    )
+    recent = and_(
+        SearchProfile.is_active.is_(True),
+        TenderMatch.profile_id.not_in(isolated_market_profile_ids()),
+        TenderMatch.ai_relevance.is_not(False),
+        TenderMatch.status.in_((MatchStatus.NEW, MatchStatus.PROCESSED, MatchStatus.EXPIRED)),
+    )
+    matches = (
+        select(TenderMatch.tender_id).join(SearchProfile)
+        .where(TenderMatch.status.not_in((MatchStatus.WON, MatchStatus.LOST)))
+    )
+    return (
+        select(Tender).join(TenderSource).outerjoin(TenderResult)
+        .where(TenderSource.code.in_(("goszakupki_by", "icetrade_by")),
+               TenderSource.is_active.is_(True),
+               TenderResult.id.is_(None),
+               Tender.deadline_at < now,
+               Tender.status.notin_(completed_statuses),
+               or_(Tender.id.in_(matches.where(tracked)),
+                   and_(Tender.deadline_at >= now - timedelta(days=14),
+                        Tender.id.in_(matches.where(recent)))))
+    )
+
+
+def get_pending_results_max_id(session: Session) -> int | None:
+    """Return the upper ID boundary for one pending results snapshot."""
+    stmt = _pending_results(datetime.now(timezone.utc)).with_only_columns(func.max(Tender.id))
     return session.execute(stmt).scalar_one_or_none()
 
 
@@ -1022,14 +1045,8 @@ def check_results_for_active_tenders(
     now = datetime.now(timezone.utc)
     
     # Ищем тендеры с прошедшим дедлайном, которые не находятся в конечном статусе
-    completed_statuses = ["closed", "canceled", "manque", "завершен", "отменен", "не состоялся", "признан несостоявшимся", "отменена"]
-    
     stmt = (
-        select(Tender)
-        .outerjoin(TenderResult)
-        .where(TenderResult.id == None)
-        .where(Tender.deadline_at < now)
-        .where(Tender.status.notin_(completed_statuses))
+        _pending_results(now)
         .where(Tender.id > after_id)
         .order_by(Tender.id.asc())
         .limit(batch_limit)

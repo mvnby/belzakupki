@@ -10,7 +10,7 @@ from ops.honor.watch import source_probe, source_watch as monitor
 
 def sample(now, page=1, **rows):
     data = {site: row(now) for site in monitor.SOURCES}
-    return dict(data, page=page) | rows
+    return dict(data, page=page, last_gap=0) | rows
 
 
 def row(at, status="ok", pending=0, cooldown=0):
@@ -116,7 +116,7 @@ def test_invalid_health_is_never_success(bad):
 
 def test_read_only_probe_and_bad_output():
     with patch.object(source_probe.subprocess, "run") as run:
-        run.return_value.stdout = json.dumps([row(10)] * 4 + [39]).encode()
+        run.return_value.stdout = json.dumps([row(10)] * 4 + [39, 0]).encode()
         assert source_probe.snapshot() == sample(10, page=39)
         args = run.call_args.args[0]
         assert "EVAL_RO" in args and "belzakupki-redis-1" in args
@@ -126,3 +126,15 @@ def test_read_only_probe_and_bad_output():
             assert source_probe.snapshot() is None
         run.side_effect = TimeoutExpired("docker", 8)
         assert source_probe.snapshot() is None
+
+
+def test_gap_is_reported_once_without_misleading_recovery(tmp_path):
+    path = tmp_path / "state.json"
+    send = Mock(return_value=(True, 0))
+    monitor.tick(path, sample(100, page=56), 100, send)
+    for now in (200, 300, 400):
+        monitor.tick(path, sample(now, last_gap=175), now, send)
+    assert send.call_count == 2
+    assert "60 страниц" in send.call_args.args[0]
+    monitor.tick(path, sample(500, last_gap=450), 500, send)
+    assert send.call_count == 3
