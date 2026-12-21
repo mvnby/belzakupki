@@ -548,13 +548,18 @@ def _tender_document_response(tender: Tender, document_id: str, session: Session
     document = next((item for item in documents if item.id == document_id), None)
     if document is None:
         raise HTTPException(404, "Tender document is unavailable in this integration scope")
-    safe_name = document.name.replace('"', "'").replace("\n", " ").replace("\r", " ")
+    return _stream_document(source, base, key, document_id, document.name, document.source_url)
+
+
+def _stream_document(source: str, base: str, key: str | None, document_id: str, name: str, url: str) -> StreamingResponse:
+    """Only call after checking membership in the caller's authorized inventory."""
+    safe_name = name.replace('"', "'").replace("\n", " ").replace("\r", " ")
     disposition = f'filename="{safe_name}"' if safe_name.isascii() else f"filename*=UTF-8''{quote(safe_name, safe='')}"
     # Check before response headers are sent so a challenge never becomes
     # a successful document download. At most one bounded chunk is buffered.
     stream = cached_chunks(key, document_id) if key else None
     if stream is None:
-        stream = _download_document(source, document.source_url, base)
+        stream = _download_document(source, url, base)
     try:
         first = next(stream, b"")
     except (SourceBlocked, RedisError):

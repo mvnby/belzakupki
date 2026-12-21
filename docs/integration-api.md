@@ -305,3 +305,41 @@ inventory. Delegated files carry no extracted text from other records.
 The API validates membership and scope again before opening a cached file
 or streaming it from the original host. A missing file during a pause
 returns 503. A cache entry by itself never grants access.
+
+## Public Goszakupki invitations
+
+Set `INTEGRATION_INVITATIONS_ENABLED=true` on the API only for a trusted integration.
+The default is disabled. The same bearer key and active integration tenant are
+required. This independent permission allows lookup of one public native
+publication outside that tenant's matches. It does not expand the feed, market
+or scoped tender endpoints. Keep the Goszakupki source active and configure
+the same API proxy and source guard used for on-demand originals.
+
+* `GET /api/v1/invitations/tenders/goszakupki_by/{external_id}`
+* `GET /api/v1/invitations/tenders/goszakupki_by/{external_id}/documents/{document_id}`
+
+Both accept one optional `kind` from the exact Goszakupki procedure routes
+(`marketing`, `etrade`, `request`, `single-source`, `single-source-reference`,
+`limited`, `auction`, `other`, `two-stage-first`, `two-stage-second`).
+Normalize the publication number to 1–18 ASCII digits without leading zeros.
+For example, `auc0003959649` maps to `3959649`. Without a kind the API returns
+the canonical URL from the unique native index entry or fails. There is no
+fallback to other sources, title search or probing possible procedure types.
+If the number is absent, ask for the exact publication link. For
+`https://goszakupki.by/request/view/3959649`, use `3959649?kind=request` and
+pass the same kind on the document request. An unindexed link needs a matching
+current-page marker or a verified file for that procedure. No tender or match
+is created.
+
+The response contains only `source`, `external_id`, canonical `source_url`,
+nullable `title` and `deadline_at`, `documents` (each with `id`, `name` and
+`source_url`) and `document_inventory_complete`. Treat an incomplete inventory
+as partial, even when empty. Use the document endpoint for bytes. Each download
+checks membership in the exact current page inventory before consulting the file
+cache. Page reads share the bounded on-demand cache (up to ten minutes), guard
+and proxy. Legacy unbound links and files from other procedures are excluded.
+
+The API returns 403 when disabled, 404 for a missing publication, inactive
+source or unknown file, 409 for conflicting identities, 422 for malformed
+arguments and 503 when the page cannot be fetched. Stop on conflicts and
+request the original link rather than trying another kind.
