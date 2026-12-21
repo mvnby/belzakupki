@@ -86,21 +86,26 @@ def observe(state, data, now):
     if restored:
         enqueue(state, dict(kind="visible", at=now, names=restored))
 
-    gap = data.get("last_gap", 0) if data else 0
-    if state.get("last_gap", 0) < gap <= now + 5:
-        state["last_gap"] = gap
-        state.pop("deep", None)
-        enqueue(state, dict(kind="gap", at=gap))
+    if data:
+        # Keep the existing unprefixed keys for the deployed Goszakupki state.
+        for site, prefix in (("goszakupki_by", ""), ("gias_by", "gias_")):
+            gap_key, deep_key = prefix + "last_gap", prefix + "deep"
+            gap = data.get(gap_key, 0)
+            if state.get(gap_key, 0) < gap <= now + 5:
+                state[gap_key] = gap
+                state.pop(deep_key, None)
+                enqueue(state, dict(kind="gap", site=site, at=gap))
 
-    # A deep offset is a risk, not proof of missing tenders. When the scan
-    # rolls over it may have hit its depth cap. Do not promise full recovery.
-    if data and "goszakupki_by" not in missing and "goszakupki_by" not in open_sites:
-        page = data["page"]
-        if page >= DEPTH_WARNING and not state.get("deep"):
-            state["deep"] = True
-            enqueue(state, dict(kind="deep", at=now, page=page))
-        elif 0 < page < DEPTH_WARNING and state.pop("deep", False):
-            enqueue(state, dict(kind="rolled", at=now))
+            # A deep offset is a risk, not proof of missing tenders. When the scan
+            # rolls over it may have hit its depth cap. Do not promise full recovery.
+            if site in missing or site in open_sites:
+                continue
+            page = data.get(prefix + "page", 0)
+            if page >= DEPTH_WARNING and not state.get(deep_key):
+                state[deep_key] = True
+                enqueue(state, dict(kind="deep", site=site, at=now, page=page))
+            elif 0 < page < DEPTH_WARNING and state.pop(deep_key, False):
+                enqueue(state, dict(kind="rolled", site=site, at=now))
 
 
 def clock(ts):
@@ -109,6 +114,7 @@ def clock(ts):
 
 def message(event):
     kind = event["kind"]
+    name = NAMES[event.get("site", "goszakupki_by")]
     if kind == "summary":
         text = ("ℹ️ Очередь DevBot переполнена. Последнее известное состояние" +
                 "\n" + "\n".join(event["lines"]))
@@ -119,17 +125,16 @@ def message(event):
         names = ", ".join(NAMES[s] for s in event["names"])
         text = f"ℹ️ Состояние площадок снова доступно для проверки\n{names}"
     elif kind == "gap":
-        text = ("🔴 Госзакупки · возможен пропуск объявлений\n"
+        text = (f"🔴 {name} · возможен пропуск объявлений\n"
                 "За 60 страниц сборщик не нашёл границу предыдущего обхода. "
                 "Проверьте нужные закупки по другим источникам.")
     elif kind == "deep":
-        text = ("🟠 Госзакупки · общий список ещё не дочитан\n"
+        text = (f"🟠 {name} · общий список ещё не дочитан\n"
                 f"Продолжение со страницы {event['page']}. Часть закупок может прийти с задержкой.")
     elif kind == "rolled":
-        text = ("ℹ️ Госзакупки · начался новый обход списка\n"
+        text = (f"ℹ️ {name} · начался новый обход списка\n"
                 "Полнота предыдущего обхода не подтверждена.")
     else:
-        name = NAMES[event["site"]]
         last = event["last"]
         if kind == "blocked":
             text = (f"🔴 {name} · доступ ограничен\n"
@@ -162,6 +167,8 @@ def tick(path, data, now, send):
             lines.append(f"{NAMES[site]} · {status}")
         if state.get("deep"):
             lines.append("Госзакупки · список ещё не дочитан")
+        if state.get("gias_deep"):
+            lines.append("ГИАС · список ещё не дочитан")
         state["pending"] = [dict(kind="summary", at=now, lines=lines)]
     if json.dumps(state) != before:
         save(path, state)
@@ -173,9 +180,9 @@ def run():
     path = Path(os.environ["STATE_DIRECTORY"]) / "state.json"
     data = json.loads(RESULT.read_text())
     state = tick(path, data, time.time(), lambda text: devbot.send(config["token"], config["chat"], text))
-    print("open=%s missing=%s depth=%s pending=%d" % (
+    print("open=%s missing=%s depth=%s gias_depth=%s pending=%d" % (
         ",".join(state["incidents"]) or "-", bool(state["gaps"]),
-        data["page"] if data else "-", len(state.get("pending", [])),
+        data["page"] if data else "-", data.get("gias_page", "-") if data else "-", len(state.get("pending", [])),
     ))
 
 

@@ -86,7 +86,7 @@ Install this independent timer on the collector host with Docker and the
 existing DevBot credential. No monitor requests reach procurement sites.
 Once a minute a root probe executes one read-only Redis 7 script in
 belzakupki-redis-1. It reads access flags, global search timestamps and the
-depth of the Goszakupki feed. It never leases a probe or edits Redis.
+depth of the Goszakupki and GIAS feeds. It never leases a probe or edits Redis.
 Only the restricted systemd notifier sends messages. It keeps its own
 incident state and delivery queue in /var/lib/source-watch.
 
@@ -99,7 +99,8 @@ incident state and delivery queue in /var/lib/source-watch.
 - A missing or unreadable source reports a monitoring problem after five
   minutes. Missing snapshots preserve active incidents. Restoring telemetry
   by itself does not prove that collection resumed.
-- At page 30 of the 60-page Goszakupki limit, report possible delays once.
+- At page 30 of the 60-page limit, report possible delays once per feed
+  for both Goszakupki and GIAS.
   If the 60-page cap is reached without finding the previous boundary,
   the committed feed timestamp last_gap triggers a separate warning once.
   A reset alone does not establish that the previous scan was complete.

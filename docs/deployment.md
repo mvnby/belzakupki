@@ -140,13 +140,13 @@ eligible beyond the window unless already won or lost. Final tenders and
 saved outcomes are excluded. A Kitlane lead may have no reverse CRM link.
 Selection never deletes history or closes a deal.
 
-## Goszakupki coverage and comparison
+## Goszakupki and GIAS coverage and comparison
 
-The global scan keeps its six-page maximum per run. While catching up, it
+Each global scan keeps its six-page maximum per run. While catching up, it
 checks up to three newest pages before resuming the older interval. Markers
 advance only with the committed scan. A burst can still exceed capacity.
 A missing previous boundary at the 60-page cap records `last_gap` in the
-feed cursor. Deploy the independent [source monitor](../ops/honor/watch/README.md)
+independent cursor of each feed. Deploy the independent [source monitor](../ops/honor/watch/README.md)
 to report this case even if a later search succeeds. The [overlap report](source-overlap.md)
 compares saved references without contacting any site.
 
