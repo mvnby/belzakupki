@@ -33,12 +33,16 @@ def observe(state: dict, sample: str, now: int) -> None:
     state["down_since"] = None if online else first
     if not online:
         state["probe_error"] = state["local"]
+    enqueue(state, {"at": first, "online": online, "local": state["probe_error"], "since": incident})
+
+
+def enqueue(state: dict, event: dict) -> None:
     events = state.setdefault("pending", [])
     if len(events) >= MAX_EVENTS:
         # Keep the outstanding oldest event and the most recent state.
         del events[1:3]
         state["omitted"] = state.get("omitted", 0) + 2
-    events.append({"at": first, "online": online, "local": state["probe_error"], "since": incident})
+    events.append(event)
 
 
 def message(event: dict) -> str:
@@ -74,10 +78,15 @@ def tick(path: Path, sample: str, now: int, send) -> dict:
     state = json.loads(path.read_text()) if path.exists() else {}
     observe(state, sample, now)
     save(path, state)
+    return flush(path, state, now, send, message)
+
+
+def flush(path: Path, state: dict, now: int, send, render) -> dict:
+    """Deliver one previously persisted event. Preserve order across restarts."""
     if state.get("pending") and state.get("retry_at", 0) <= now:
         event = state["pending"][0]
         started = time.monotonic()
-        delivered, delay = send(message(event))
+        delivered, delay = send(render(event))
         if delivered:
             state["pending"].pop(0)
             state.update(retry_at=0, backoff=0)

@@ -1,0 +1,173 @@
+"""Report collector transitions, independently of the HONOR reachability timer."""
+from datetime import datetime
+import json
+import os
+from pathlib import Path
+import time
+
+if __name__ == "__main__":
+    import devbot
+    from watch import MINSK, enqueue, flush, save
+    from source_probe import RESULT, SOURCES
+else:
+    from .watch import MINSK, enqueue, flush, save
+    from .source_probe import RESULT, SOURCES
+
+NAMES = dict(goszakupki_by="Госзакупки", icetrade_by="IceTrade",
+             gias_by="ГИАС", butb_by="БУТБ")
+STALE = 7200
+UNKNOWN = 300
+DEPTH_WARNING = 30
+
+
+def parse(row, now):
+    if not isinstance(row, list) or len(row) != 4:
+        return None
+    blocked, cooldown, status, stamp = row
+    if blocked not in (0, 1) or cooldown not in (0, 1):
+        return None
+    last = None
+    if isinstance(stamp, str):
+        try:
+            dt = datetime.fromisoformat(stamp)
+            if dt.tzinfo and dt.timestamp() <= now + 5:
+                last = dt.timestamp()
+        except (ValueError, OverflowError, OSError):
+            pass
+    if blocked:
+        return "blocked", last
+    if cooldown or last is None or status not in ("ok", "failed", "blocked"):
+        return None
+    return status if status != "blocked" else "waiting", last
+
+
+def observe(state, data, now):
+    open_sites = state.setdefault("incidents", {})
+    missing = []
+    for site in SOURCES:
+        result = parse(data.get(site), now) if data else None
+        if result is None:
+            missing.append(site)
+            continue
+        status, last = result
+        incident = open_sites.get(site)
+        if status == "blocked":
+            if not incident or incident["kind"] != "blocked":
+                open_sites[site] = dict(kind="blocked", since=now, last=last)
+                enqueue(state, dict(kind="blocked", site=site, at=now, last=last))
+            elif last is not None:
+                # A fresh denial after a brief success must supersede that success.
+                incident["last"] = max(last, incident["last"] or 0)
+        elif incident:
+            # Expired cooldowns, stale success timestamps and lost Redis keys
+            # never reopen a site. Only a new committed global search can.
+            if (status == "ok" and now - last < STALE
+                    and last > max(incident["since"], incident["last"] or 0)):
+                del open_sites[site]
+                enqueue(state, dict(kind="ok", site=site, at=now, last=last))
+        elif now - last >= STALE:
+            open_sites[site] = dict(kind="stale", since=now, last=last)
+            enqueue(state, dict(kind="stale", site=site, at=now, last=last))
+
+    # Keep a separate clock per source. A collector outage may affect
+    # more sources while one was already unreadable.
+    gaps = state.setdefault("gaps", {})
+    lost, restored = [], []
+    for site in SOURCES:
+        if site in missing:
+            gap = gaps.setdefault(site, {"since": now})
+            if now - gap["since"] >= UNKNOWN and not gap.get("alerted"):
+                gap["alerted"] = True
+                lost.append(site)
+        elif gaps.pop(site, {}).get("alerted"):
+            restored.append(site)
+    if lost:
+        enqueue(state, dict(kind="blind", at=now, names=lost))
+    if restored:
+        enqueue(state, dict(kind="visible", at=now, names=restored))
+
+    # A deep offset is a risk, not proof of missing tenders. When the scan
+    # rolls over it may have hit its depth cap. Do not promise full recovery.
+    if data and "goszakupki_by" not in missing and "goszakupki_by" not in open_sites:
+        page = data["page"]
+        if page >= DEPTH_WARNING and not state.get("deep"):
+            state["deep"] = True
+            enqueue(state, dict(kind="deep", at=now, page=page))
+        elif 0 < page < DEPTH_WARNING and state.pop("deep", False):
+            enqueue(state, dict(kind="rolled", at=now))
+
+
+def clock(ts):
+    return datetime.fromtimestamp(ts, MINSK).strftime("%d.%m %H:%M")
+
+
+def message(event):
+    kind = event["kind"]
+    if kind == "summary":
+        text = ("ℹ️ Очередь DevBot переполнена. Последнее известное состояние" +
+                "\n" + "\n".join(event["lines"]))
+    elif kind == "blind":
+        names = ", ".join(NAMES[s] for s in event["names"])
+        text = f"🟠 BY не получает данные мониторинга более 5 минут\n{names}. Проверьте сборщик и Redis."
+    elif kind == "visible":
+        names = ", ".join(NAMES[s] for s in event["names"])
+        text = f"ℹ️ Состояние площадок снова доступно для проверки\n{names}"
+    elif kind == "deep":
+        text = ("🟠 Госзакупки · общий список ещё не дочитан\n"
+                f"Продолжение со страницы {event['page']}. Часть закупок может прийти с задержкой.")
+    elif kind == "rolled":
+        text = ("ℹ️ Госзакупки · начался новый обход списка\n"
+                "Полнота предыдущего обхода не подтверждена.")
+    else:
+        name = NAMES[event["site"]]
+        last = event["last"]
+        if kind == "blocked":
+            text = (f"🔴 {name} · доступ ограничен\n"
+                    "Сборщик приостановил запросы. После часовой паузы он сам проверит доступ.")
+        elif kind == "stale":
+            text = f"🟠 {name} · нет успешного общего поиска уже 2 часа или дольше"
+        else:
+            text = f"🟢 {name} · общий поиск снова работает"
+        if last is not None:
+            text += f"\nПоследний успешный поиск {clock(last)}."
+    return text + f"\n{clock(event['at'])} · Минск"
+
+
+def tick(path, data, now, send):
+    before = path.read_text() if path.exists() else ""
+    state = json.loads(before) if before else {}
+    observe(state, data, now)
+    if state.pop("omitted", 0):
+        # A long Telegram outage can fill the queue. Replace incomplete
+        # transitions with a consistent baseline for subsequent recoveries.
+        lines = []
+        for site in SOURCES:
+            incident = state["incidents"].get(site)
+            if site in state["gaps"]:
+                status = "нет данных"
+            elif incident:
+                status = "доступ ограничен" if incident["kind"] == "blocked" else "поиск задержан"
+            else:
+                status = "без тревог"
+            lines.append(f"{NAMES[site]} · {status}")
+        if state.get("deep"):
+            lines.append("Госзакупки · список ещё не дочитан")
+        state["pending"] = [dict(kind="summary", at=now, lines=lines)]
+    if json.dumps(state) != before:
+        save(path, state)
+    return flush(path, state, now, send, message)
+
+
+def run():
+    config = json.loads((Path(os.environ["CREDENTIALS_DIRECTORY"]) / "devbot.json").read_text())
+    path = Path(os.environ["STATE_DIRECTORY"]) / "state.json"
+    data = json.loads(RESULT.read_text())
+    state = tick(path, data, time.time(), lambda text: devbot.send(config["token"], config["chat"], text))
+    print("open=%s missing=%s depth=%s pending=%d" % (
+        ",".join(state["incidents"]) or "-", bool(state["gaps"]),
+        data["page"] if data else "-", len(state.get("pending", [])),
+    ))
+
+
+if __name__ == "__main__":
+    run()
