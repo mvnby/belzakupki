@@ -568,6 +568,14 @@ def test_document_download_validates_each_redirect(monkeypatch):
         ))
     assert Client.requested_urls == ["https://example.org/files/start.doc"]
 
+    monkeypatch.setattr("worker.document_transport.guard_for", lambda source: None)
+    Client.requested_urls = []
+    Client.responses = [Response(302, {"location": "/request/get-file/456?c=detail&f=1&download=1"})]
+    original = "https://goszakupki.by/request/get-file/123?c=detail&f=1&download=1"
+    with pytest.raises(HTTPException, match="redirect is unavailable"):
+        list(opportunities._download_document("goszakupki_by", original, "https://goszakupki.by"))
+    assert Client.requested_urls == [original]
+
     assert opportunities._safe_source_url("https://example.org:444/doc", "https://example.org") is None
     assert opportunities._safe_source_url("https://user:pass@example.org/doc", "https://example.org") is None
     assert opportunities._safe_source_url("https://example.org/doc", "https://user:pass@example.org") is None
@@ -850,3 +858,159 @@ def test_empty_gias_lookup_does_not_claim_a_delegated_inventory(integration, mon
     data = client.get("/api/v1/tenders/gias_by/123", headers=headers).json()
     assert data["documents"] == [] and data["documents_source_url"] is None
     assert data["document_inventory_complete"] is False
+
+
+INVITATION = "/api/v1/invitations/tenders/goszakupki_by/3959649"
+PUBLICATION = "https://goszakupki.by/request/view/3959649"
+FILE_LINK = "https://goszakupki.by/request/get-file/3959649?c=detail&f=1&download=1"
+FILE_PAGE = '<h1>Поставка</h1><a href="/request/get-file/3959649?c=detail&amp;f=1">ТЗ.pdf</a>'
+
+
+@pytest.fixture
+def invitation(integration, monkeypatch):
+    client, session, matches, headers = integration
+    source = TenderSource(code="goszakupki_by", name="GOS", base_url="https://goszakupki.by")
+    session.add(source)
+    session.commit()
+    monkeypatch.setenv("INTEGRATION_INVITATIONS_ENABLED", "true")
+    monkeypatch.setattr("apps.api.goszakupki_document_inventory._cache", OrderedDict())
+    fetch = Mock(return_value=FILE_PAGE)
+    monkeypatch.setattr("apps.api.goszakupki_document_inventory.fetch_tender_html", fetch)
+    download = Mock(side_effect=lambda *args: iter([b"file"]))
+    monkeypatch.setattr("apps.api.opportunities._download_document", download)
+    monkeypatch.setattr("apps.api.opportunities.cached_chunks", Mock(return_value=None))
+    return client, session, headers, source, fetch, download
+
+
+def test_invitation_requires_opt_in_active_tenant_and_source(invitation, monkeypatch):
+    client, session, headers, source, fetch, download = invitation
+    for url in (INVITATION, INVITATION + "/documents/" + "a" * 64):
+        monkeypatch.delenv("INTEGRATION_INVITATIONS_ENABLED", raising=False)
+        assert client.get(url + "?kind=request").status_code == 401
+        assert client.get(url + "?kind=request", headers=headers).status_code == 403
+        monkeypatch.setenv("INTEGRATION_INVITATIONS_ENABLED", "true")
+        tenant = session.get(Tenant, 1)
+        tenant.is_active = False
+        session.commit()
+        assert client.get(url + "?kind=request", headers=headers).status_code == 403
+        tenant.is_active = True
+        source.is_active = False
+        session.commit()
+        assert client.get(url + "?kind=request", headers=headers).status_code == 404
+        source.is_active = True
+        session.commit()
+    fetch.assert_not_called()
+    download.assert_not_called()
+
+
+def test_invitation_normalized_native_identity_outside_profiles(invitation, integration):
+    client, session, headers, source, fetch, download = invitation
+    tender = integration[2][1].tender  # second tenant only
+    tender.source = source
+    tender.url = PUBLICATION
+    tender.external_id = "3959649"
+    tender.raw_data = {"source_number": "auc0003959649", "contacts": {"name": "Private"},
+                       "attachments": [{"name": "Old.pdf", "url": FILE_LINK}]}
+    session.commit()
+    assert client.get("/api/v1/tenders/goszakupki_by/3959649", headers=headers).status_code == 404
+    response = client.get(INVITATION, headers=headers)
+    assert response.status_code == 200
+    payload = response.json()
+    assert set(payload) == {"source", "external_id", "title", "deadline_at", "source_url",
+                            "documents", "document_inventory_complete"}
+    assert payload["source_url"] == PUBLICATION and payload["source"] == "goszakupki_by"
+    assert payload["title"] == tender.title and payload["deadline_at"] is not None
+    assert payload["external_id"] == "3959649" and payload["document_inventory_complete"]
+    assert len(payload["documents"]) == 1
+    document = payload["documents"][0]
+    assert document == {"id": document["id"], "name": "ТЗ.pdf", "source_url": FILE_LINK}
+    assert client.get(INVITATION + "?kind=request", headers=headers).json() == payload
+    fetch.assert_called_once_with(PUBLICATION, timeout=3, max_page_bytes=2 * 1024 * 1024)
+    download.assert_not_called()
+
+
+@pytest.mark.parametrize("suffix", [
+    "03959649", "auc0003959649", "0", "１２３４", "3959649?kind=unknown", "3959649?kind=auction&kind=request",
+    "3959649?kind=request%2fother", "3959649?url=https://example.org", "3959649/documents/invalid?kind=request",
+])
+def test_invitation_rejects_malformed_input_before_fetch(invitation, suffix):
+    client, _, headers, _, fetch, download = invitation
+    assert client.get(INVITATION.rsplit("/", 1)[0] + "/" + suffix, headers=headers).status_code == 422
+    fetch.assert_not_called()
+    download.assert_not_called()
+
+
+@pytest.mark.parametrize("raw, url, query", [
+    ({"source_number": "auc0003959650"}, PUBLICATION, ""),
+    ({"source_number": "auc0003959649extra"}, PUBLICATION, ""),
+    ({"canonical_url": PUBLICATION.replace("request", "auction")}, PUBLICATION, ""),
+    ({"canonical_reference_conflict": True}, PUBLICATION, "?kind=request"),
+    ({}, PUBLICATION, "?kind=auction"),
+    ({}, PUBLICATION + "0", "?kind=request"),
+    ({}, "https://example.org/request/view/3959649", ""),
+])
+def test_invitation_native_conflicts_fail_closed(invitation, raw, url, query):
+    client, session, headers, source, fetch, download = invitation
+    session.add(Tender(source_id=source.id, external_id="3959649", title="Example", url=url, raw_data=raw))
+    session.commit()
+    assert client.get(INVITATION + query, headers=headers).status_code == 409
+    fetch.assert_not_called()
+    download.assert_not_called()
+
+
+def test_invitation_only_exact_link_without_index_and_recheck_before_stream(invitation, monkeypatch):
+    client, session, headers, _, fetch, download = invitation
+    other = session.scalar(select(Tender))
+    other.external_id = "3959649"
+    other.raw_data = {"source_number": "auc0003959649", "canonical_url": PUBLICATION}
+    session.commit()
+    assert client.get(INVITATION, headers=headers).status_code == 404
+    fetch.assert_not_called()
+    initial_count = session.scalar(select(func.count(Tender.id)))
+    fetch.return_value = FILE_PAGE + '''
+        <a href="/request/get-file/3959650?c=detail&amp;f=2">Foreign.pdf</a>
+        <a href="/auction/get-file/3959649?c=detail&amp;f=2">Wrong type</a>
+        <a href="/get-file/shared.pdf">Unbound.pdf</a>
+        <a href="/request/get-file/3959649?c=detail&amp;f=2&amp;url=foreign">Wrong args</a>
+        <a href="https://example.org/request/get-file/3959649?c=detail&amp;f=1">External</a>
+    '''
+    payload = client.get(INVITATION + "?kind=request", headers=headers).json()
+    assert payload["title"] == "Поставка" and payload["deadline_at"] is None
+    assert not payload["document_inventory_complete"]
+    assert len(payload["documents"]) == 1
+    ident = payload["documents"][0]["id"]
+    document_url = INVITATION + "/documents/" + ident
+    assert client.get(document_url, headers=headers).status_code == 404
+    assert client.get(INVITATION + "/documents/" + "a" * 64 + "?kind=request", headers=headers).status_code == 404
+    download.assert_not_called()
+    assert client.get(document_url + "?kind=request", headers=headers).content == b"file"
+    download.assert_called_once_with("goszakupki_by", FILE_LINK, "https://goszakupki.by")
+    fetch.assert_called_once()
+    monkeypatch.setattr("apps.api.goszakupki_document_inventory._cache", OrderedDict())
+    cache = Mock(return_value=iter([b"old"]))
+    monkeypatch.setattr("apps.api.opportunities.cached_chunks", cache)
+    fetch.return_value = FILE_PAGE.replace("f=1", "f=2")
+    assert client.get(document_url + "?kind=request", headers=headers).status_code == 404
+    cache.assert_not_called()
+    assert session.scalar(select(func.count(Tender.id))) == initial_count
+
+
+@pytest.mark.parametrize("html, status", [
+    ("<h1>Вход</h1>", 404),
+    ('<a href="/request/view/3959649">Related</a><p>Файлы отсутствуют</p>', 404),
+    ('<li class="active"><a href="/auction/view/3959649">Other</a></li>' + FILE_PAGE, 409),
+    ('<link rel="canonical" href="/request/view/123">' + FILE_PAGE, 409),
+    ('<li class="active"><a href="/request/view/3959649">Current</a></li><p>Файлы отсутствуют</p>', 200),
+    (None, 503),
+])
+def test_invitation_verify_current_publication_page(invitation, html, status):
+    client, _, headers, _, fetch, download = invitation
+    if html is None:
+        fetch.side_effect = httpx.ReadTimeout("timeout")
+    else:
+        fetch.return_value = html
+    response = client.get(INVITATION + "?kind=request", headers=headers)
+    assert response.status_code == status
+    if status == 200:
+        assert response.json()["document_inventory_complete"] and response.json()["documents"] == []
+    download.assert_not_called()

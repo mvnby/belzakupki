@@ -9,6 +9,8 @@ from time import monotonic
 
 from bs4 import BeautifulSoup
 
+from worker.sources.canonical import normalize_procurement_url
+from worker.sources.originals import BASE
 from worker.sources.goszakupki_by import attachments_from_page, explicitly_empty_inventory, fetch_tender_html
 from worker.sources.goszakupki_lots import native_lots
 
@@ -29,6 +31,22 @@ class PublicInventory:
     complete: bool
     lots: tuple[dict[str, str], ...]
     lots_complete: bool
+    page_matches: bool | None = None
+    title: str | None = None
+
+
+def _page_matches(page: BeautifulSoup, canonical_url: str) -> bool | None:
+    """Only current-page markers count, never an arbitrary related procedure."""
+    matched = None
+    for link in page.select('link[rel~=canonical][href], li.active > a[href], a.active[href], a[aria-current="page"][href]'):
+        href = link["href"].strip()
+        url = normalize_procurement_url(BASE + href if href.startswith("/") else href)
+        if link.name == "a" and (not url or not url.startswith(BASE + "/")):
+            continue  # unrelated navigation tab
+        if url != canonical_url:
+            return False
+        matched = True
+    return matched
 
 
 _cache: OrderedDict[str, tuple[float, PublicInventory | None]] = OrderedDict()
@@ -65,9 +83,12 @@ def refresh_inventory(canonical_url: str) -> PublicInventory | None:
                         if len(attachment["name"]) <= MAX_DOCUMENT_NAME and len(attachment["url"]) <= MAX_DOCUMENT_URL)
         lots, lots_complete = native_lots(page) or ([], False)
         bounded_lots = tuple({key: value[:1000] for key, value in lot.items()} for lot in lots[:MAX_LOTS])
+        heading = page.find("h1")
         result = PublicInventory(
             bounded, complete=len(bounded) == len(attachments) and (bool(bounded) or explicitly_empty_inventory(page)),
             lots=bounded_lots, lots_complete=lots_complete and list(bounded_lots) == lots,
+            page_matches=_page_matches(page, canonical_url),
+            title=(heading.get_text(" ", strip=True)[:1000] or None) if heading else None,
         )
     except Exception as error:
         logger.warning("Goszakupki document inventory unavailable: %s", type(error).__name__)

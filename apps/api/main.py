@@ -74,9 +74,11 @@ from fastapi.staticfiles import StaticFiles
 app.mount("/assets", StaticFiles(directory="apps/api/static/assets", check_dir=False), name="assets")
 
 from apps.api.health import router as health_router
+from apps.api.invitations import router as invitations_router
 from apps.api.opportunities import router as opportunities_router
 from apps.api.tender_market import router as tender_market_router
 app.include_router(health_router)
+app.include_router(invitations_router)
 app.include_router(opportunities_router)
 app.include_router(tender_market_router)
 
