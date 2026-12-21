@@ -274,3 +274,10 @@ Empty values preserve direct production routing. Connect and test the
 [private relay](../ops/honor/README.md) before enabling either setting.
 Do not set a process-wide HTTP proxy. Uncached document reads by the API
 remain on its existing connection. Keep shared source cooldowns intact.
+
+## Weekly database retention
+
+The [BY retention timer](../ops/retention/README.md) runs independently of
+Compose. It shares the deployment lock above. Before changing the PostgreSQL
+image, database identity, mirror references or incoming tender foreign keys,
+review and rehearse the retention job against the new schema as well.

@@ -1,0 +1,33 @@
+[Unit]
+Description=Back up and prune unlinked Belzakupki tenders
+After=docker.service
+Requires=docker.service
+StartLimitIntervalSec=3h
+StartLimitBurst=3
+
+[Service]
+Type=oneshot
+RuntimeDirectory=belzakupki-retention
+RuntimeDirectoryMode=0700
+Environment=DOCKER_CONFIG=/run/belzakupki-retention
+ExecStart=/usr/bin/python3 -I -B -u /opt/belzakupki-retention/weekly.py --apply
+TimeoutStartSec=30min
+Restart=on-failure
+RestartSec=15min
+UMask=0077
+Nice=10
+IOSchedulingClass=best-effort
+IOSchedulingPriority=7
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/opt/belzakupki/backups /opt/belzakupki/.kitlane-deploy.lock
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX
+RestrictSUIDSGID=yes
+CapabilityBoundingSet=
+LimitCORE=0
