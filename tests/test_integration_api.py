@@ -835,3 +835,18 @@ def test_explicit_empty_page_does_not_confirm_stale_links(integration, monkeypat
     session.commit()
     item = _first_tender(client, headers)
     assert item["document_count"] == 1 and not item["document_inventory_complete"]
+
+
+def test_empty_gias_lookup_does_not_claim_a_delegated_inventory(integration, monkeypatch):
+    client, session, matches, headers = integration
+    tender = matches[0].tender
+    tender.source.code, tender.source.base_url = "gias_by", "https://gias.by"
+    tender.url, tender.external_id = "https://gias.by/gias/#/purchase/current/123", "123"
+    tender.raw_data = {"raw_data": {
+        "purchaseGiasId": "123", "auctionUrl": "https://goszakupki.by/auction/view/123",
+    }}
+    session.commit()
+    monkeypatch.setattr("apps.api.opportunities.refresh_inventory", Mock(return_value=None))
+    data = client.get("/api/v1/tenders/gias_by/123", headers=headers).json()
+    assert data["documents"] == [] and data["documents_source_url"] is None
+    assert data["document_inventory_complete"] is False

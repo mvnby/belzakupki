@@ -381,6 +381,10 @@ def _document_links(
             extracted_text=extracted_text[:EXTRACTED_DOCUMENT_TEXT_LIMIT] if extracted_text else None,
             extracted_text_truncated=bool(extracted_text and len(extracted_text) > EXTRACTED_DOCUMENT_TEXT_LIMIT),
         ))
+    # A pointer alone does not delegate any files. Older GIAS orders may
+    # lack a verified canonical URL and must still open when the lookup fails.
+    if origin and not documents:
+        return [], False, None
     return documents, complete, origin
 
 
