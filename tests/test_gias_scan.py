@@ -192,3 +192,26 @@ def test_scheduled_global_retry_after_db_rollback_replays_the_same_boundary(upst
         assert gias.GiasScan(redis).key in redis
         assert pages == [0, 1, 0, 1]
     engine.dispose()
+
+
+def test_gias_prioritizes_three_fresh_pages_and_records_depth_loss(upstream):
+    redis = Progress()
+    scan = gias.GiasScan(redis)
+    ids = list(range(1, 1900))
+    pages, details = serve(upstream, ids)
+    gias.fetch_tenders(limit=120, scan=scan)
+    scan.save()
+    state = next(iter(scan.progress["queries"].values()))
+    state.update(head=state["anchor"], page=59, anchor=["removed"])
+    scan.save()
+    ids[:0] = range(2000, 2050)
+    pages.clear()
+    details.clear()
+    again = gias.GiasScan(redis)
+    rows = gias.fetch_tenders(limit=120, scan=again)
+    assert pages == [0, 1, 2, 57, 58, 59]
+    assert [r["external_id"] for r in rows[:50]] == list(map(str, range(2000, 2050)))
+    assert len(details) == 120
+    assert "last_gap" not in json.loads(redis[again.key])
+    again.save()
+    assert json.loads(redis[again.key])["last_gap"] > 0

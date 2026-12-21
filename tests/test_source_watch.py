@@ -10,7 +10,7 @@ from ops.honor.watch import source_probe, source_watch as monitor
 
 def sample(now, page=1, **rows):
     data = {site: row(now) for site in monitor.SOURCES}
-    return dict(data, page=page, last_gap=0) | rows
+    return dict(data, page=page, last_gap=0, gias_page=1, gias_last_gap=0) | rows
 
 
 def row(at, status="ok", pending=0, cooldown=0):
@@ -116,7 +116,7 @@ def test_invalid_health_is_never_success(bad):
 
 def test_read_only_probe_and_bad_output():
     with patch.object(source_probe.subprocess, "run") as run:
-        run.return_value.stdout = json.dumps([row(10)] * 4 + [39, 0]).encode()
+        run.return_value.stdout = json.dumps([row(10)] * 4 + [39, 0, 1, 0]).encode()
         assert source_probe.snapshot() == sample(10, page=39)
         args = run.call_args.args[0]
         assert "EVAL_RO" in args and "belzakupki-redis-1" in args
@@ -137,4 +137,19 @@ def test_gap_is_reported_once_without_misleading_recovery(tmp_path):
     assert send.call_count == 2
     assert "60 страниц" in send.call_args.args[0]
     monitor.tick(path, sample(500, last_gap=450), 500, send)
+    assert send.call_count == 3
+
+
+def test_gias_and_gos_coverage_remain_independent_at_upgrade(tmp_path):
+    path = tmp_path / "state.json"
+    path.write_text(json.dumps({"deep": True, "pending": [{"kind": "deep", "page": 31, "at": 50}]}))
+    send = Mock(return_value=(True, 0))
+    monitor.tick(path, sample(100, page=41, gias_page=51), 100, send)
+    assert "Госзакупки" in send.call_args.args[0]
+    monitor.tick(path, sample(200, page=45, gias_page=58), 200, send)
+    assert "ГИАС" in send.call_args.args[0] and "51" in send.call_args.args[0]
+    state = monitor.tick(path, sample(300, page=45, gias_last_gap=251), 300, send)
+    assert "ГИАС" in send.call_args.args[0] and "60 страниц" in send.call_args.args[0]
+    assert state["deep"] and not state.get("gias_deep")
+    monitor.tick(path, sample(400, page=45, gias_last_gap=251), 400, send)
     assert send.call_count == 3
