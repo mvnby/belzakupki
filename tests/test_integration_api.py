@@ -568,6 +568,14 @@ def test_document_download_validates_each_redirect(monkeypatch):
         ))
     assert Client.requested_urls == ["https://example.org/files/start.doc"]
 
+    monkeypatch.setattr("worker.document_transport.guard_for", lambda source: None)
+    Client.requested_urls = []
+    Client.responses = [Response(302, {"location": "/request/get-file/456?c=detail&f=1&download=1"})]
+    original = "https://goszakupki.by/request/get-file/123?c=detail&f=1&download=1"
+    with pytest.raises(HTTPException, match="redirect is unavailable"):
+        list(opportunities._download_document("goszakupki_by", original, "https://goszakupki.by"))
+    assert Client.requested_urls == [original]
+
     assert opportunities._safe_source_url("https://example.org:444/doc", "https://example.org") is None
     assert opportunities._safe_source_url("https://user:pass@example.org/doc", "https://example.org") is None
     assert opportunities._safe_source_url("https://example.org/doc", "https://user:pass@example.org") is None

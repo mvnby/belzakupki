@@ -90,6 +90,10 @@ def download_document(source_code: str, source_url: str, source_base_url: str, *
                 if guard:
                     guard.check_response(upstream)
                 if upstream.is_redirect:
+                    # A different path on the same host can be another procedure.
+                    # Keep verified per-procedure originals bound to their exact URL.
+                    if source_code == "goszakupki_by" and "/get-file/" in urlparse(source_url).path:
+                        raise DocumentError(502, "Publication document redirect is unavailable")
                     location = upstream.headers.get("location")
                     next_url = _safe_source_url(urljoin(current_url, location or ""), source_base_url)
                     if not next_url:
