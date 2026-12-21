@@ -79,3 +79,51 @@ journalctl -u honor-watch-test.service -n 10 --no-pager
 To suspend monitoring, run `systemctl disable --now honor-watch.timer` and
 `systemctl stop honor-watch.service`. This preserves credentials, incident
 state and the existing Docker and Windows services.
+
+## Procurement alerts on BY
+
+Install this independent timer on the collector host with Docker and the
+existing DevBot credential. No monitor requests reach procurement sites.
+Once a minute a root probe executes one read-only Redis 7 script in
+belzakupki-redis-1. It reads access flags, global search timestamps and the
+depth of the Goszakupki feed. It never leases a probe or edits Redis.
+Only the restricted systemd notifier sends messages. It keeps its own
+incident state and delivery queue in /var/lib/source-watch.
+
+- Goszakupki and IceTrade report an access restriction when probe-required
+  exists, even on the first observation. This signal does not identify a
+  specific HTTP code. A later successful global search must be newer than
+  the incident and any success seen while blocked, with both guard keys gone.
+- All four sites report a stale global search after two hours. An empty
+  successful search counts as fresh. Profile matches do not affect this test.
+- A missing or unreadable source reports a monitoring problem after five
+  minutes. Missing snapshots preserve active incidents. Restoring telemetry
+  by itself does not prove that collection resumed.
+- At page 30 of the 60-page Goszakupki limit, report possible delays once.
+  A reset announces a new cycle. The previous scan may have hit its limit.
+  Check worker logs for "scan lost overlap" before assuming complete coverage.
+- Pending notices retry in order, one per minute. Beyond 32 events a current
+  summary replaces the backlog. A lost acknowledgement can cause duplicates.
+  Both timers require BY to be running.
+
+From the reviewed release directory on BY as root, install the files together.
+The first run sends real alerts for existing issues to the paired chat.
+There is no need to change the HONOR timer or restart the application.
+
+```sh
+set -eu
+test "$(stat -c '%u:%g:%a' /etc/honor-watch/devbot.json)" = 0:0:600
+install -d -m 0755 /opt/source-watch
+install -m 0644 source_probe.py source_watch.py devbot.py watch.py /opt/source-watch/
+install -m 0644 source-watch.service source-watch.timer /etc/systemd/system/
+systemd-analyze verify /etc/systemd/system/source-watch.service /etc/systemd/system/source-watch.timer
+systemctl daemon-reload
+systemctl enable --now source-watch.timer
+systemctl list-timers source-watch.timer --all
+journalctl -u source-watch.service -n 16 --no-pager
+```
+
+Check for fresh successful checks and a draining pending count. A persistent
+queue suggests Telegram delivery problems. To suspend this monitor only, use
+`systemctl disable --now source-watch.timer` and `systemctl stop source-watch.service`.
+Keep the shared credential in place. On rotation coordinate both timers.

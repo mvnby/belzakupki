@@ -190,6 +190,10 @@ are described in the [integration API contract](integration-api.md#get-apiv1oppo
 
 ## Source interruptions
 
+The [optional DevBot monitor](../ops/honor/watch/README.md#procurement-alerts-on-by)
+reports access restrictions, delayed searches and recovery using the existing
+collector state. It runs independently of the application deployment.
+
 Goszakupki and IceTrade share the Redis service and use independent keys.
 A denial or a verification page sets a one-hour cooldown. After expiry only
 a global search can obtain a single probe. IceTrade performs one listing GET.
