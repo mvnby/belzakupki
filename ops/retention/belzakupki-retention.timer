@@ -1,0 +1,10 @@
+[Unit]
+Description=Weekly Belzakupki retention at 04:15 Minsk time
+
+[Timer]
+OnCalendar=Sun *-*-* 04:15:00 Europe/Minsk
+AccuracySec=1min
+Persistent=true
+
+[Install]
+WantedBy=timers.target
