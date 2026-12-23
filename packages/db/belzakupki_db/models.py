@@ -433,3 +433,18 @@ class TenderChatHistory(Base, ReprMixin):
 
     match: Mapped[TenderMatch] = relationship(back_populates="chat_histories")
     user: Mapped[User] = relationship()
+
+
+class DetailTask(Base):
+    """Single-worker queue and short-lived snapshot receipt for each notice."""
+
+    __tablename__ = "detail_tasks"
+    __table_args__ = (Index("ix_detail_tasks_due", "completed_at", "ready_at"),)
+
+    tender_id: Mapped[int] = mapped_column(ForeignKey("tenders.id", ondelete="CASCADE"), primary_key=True)
+    revision: Mapped[str] = mapped_column(String(128))
+    priority: Mapped[int]
+    attempts: Mapped[int]
+    queued_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    ready_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))

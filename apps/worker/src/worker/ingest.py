@@ -15,18 +15,21 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy import and_, func, or_, select
 from sqlalchemy.orm import Session
 
-from belzakupki_db.models import SearchProfile, Tender, TenderMatch, TenderSource, TenderResult
+from belzakupki_db.models import DetailTask, SearchProfile, Tender, TenderMatch, TenderSource, TenderResult
 from belzakupki_db.enums import MatchStatus
 from belzakupki_db.integration_scope import isolated_market_profile_ids
 from worker.scoring import score_text
-from worker.market_terms import market_keywords, market_search_profiles, market_text
+from worker.market_terms import market_keywords, market_search_profiles, market_text, market_scoring_keywords
 from worker.source_guard import SourceBlocked, guard_for
-from worker.sources.proxy import source_proxy_options
+from worker.sources.proxy import source_client_options
+from worker.collection_metrics import count
+from worker import detail_queue, document_cache
+from worker.load_control import has_capacity
 from worker.resource_limits import positive_int_env
 from worker.sources.base import parse_deadline_string
 from worker.sources.region_codes import GOSZAKUPKI_REGION_MAP
 from worker.sources.canonical import preserve_canonical_reference
-from worker.sources.originals import retain_details, preserve_files
+from worker.sources.originals import retain_details, preserve_files, document_id, original_url, verified_files
 from worker.sources.goszakupki_by import (
     BASE_URL,
     fetch_hvac_vitebsk_tenders,
@@ -125,7 +128,9 @@ def upsert_tender(
     Сравнивает хеши контента. Возвращает кортеж (Tender, is_created).
     """
     external_id = str(item["external_id"])
-    item_hash = content_hash(item)
+    # Search context is evidence of location, not a new notice revision.
+    item_hash = content_hash({k: v for k, v in item.items() if not k.startswith("search")}
+                             if source.code in detail_queue.SOURCES else item)
     
     deadline_dt = item.get("deadline_at")
     if not deadline_dt:
@@ -171,7 +176,12 @@ def upsert_tender(
         return tender, True
 
     if tender.content_hash == item_hash:
+        if source.code in detail_queue.SOURCES and len(item.get("search_regions") or []) == 1:
+            tender.raw_data = {**(tender.raw_data or {}), "search_regions": item["search_regions"]}
         return tender, False
+
+    if source.code in detail_queue.SOURCES:
+        tender.is_matched_checked = False
 
     tender.title = item["title"]
     tender.customer_name = item.get("customer_name") or (tender.customer_name if source.code == "gias_by" else None)
@@ -257,10 +267,11 @@ def score_tender(session: Session, tender: Tender, *, profiles: list[SearchProfi
         if value
     )
     native_lots = (tender.raw_data or {}).get("lots")
-    if market_scan and isinstance(native_lots, list):
+    lot_names = []
+    if isinstance(native_lots, list):
         lot_names = [row["name"] for row in native_lots[:100]
                      if isinstance(row, dict) and isinstance(row.get("name"), str)]
-        text = " ".join([text, *lot_names])
+    with_lots = " ".join([text, *lot_names])
 
     tender_region = extract_tender_region(tender)
     market_ids = isolated_market_profile_ids()
@@ -273,12 +284,12 @@ def score_tender(session: Session, tender: Tender, *, profiles: list[SearchProfi
 
         if profile.id in market_ids:
             result = score_text(
-                market_text(text),
-                market_keywords(profile.keywords),
+                market_text(with_lots),
+                market_scoring_keywords(profile),
                 market_keywords(profile.negative_keywords),
             )
         else:
-            result = score_text(text, profile.keywords, profile.negative_keywords)
+            result = score_text(with_lots if market_scan else text, profile.keywords, profile.negative_keywords)
 
         min_score = profile.min_score or 0.0
         if result.score <= 0 or result.score < min_score:
@@ -317,6 +328,7 @@ def enrich_tender_if_needed(
     was_created: bool,
     matches_count: int,
     source_code: str,
+    *, strict: bool = False,
 ) -> None:
     """Запускает глубокий парсинг страницы тендера при его создании или совпадении с профилем.
 
@@ -336,6 +348,11 @@ def enrich_tender_if_needed(
             logger.info(f"Enriching tender details for tender {tender.id} ({tender.url})...")
             details = fetch_tender_details(tender.url)
             
+            if strict and not any(details.get(field) for field in (
+                "lots", "attachments", "unp", "legal_address", "delivery_terms", "payment_terms",
+                "original_inventory_complete", "canonical_url",
+            )) and not any((details.get("contacts") or {}).values()):
+                raise ValueError("No verifiable detail fields")
             raw_data = dict(tender.raw_data or {})
             if source_code == SOURCE_CODE:
                 # A partially rendered page must not destroy the last complete snapshot.
@@ -350,6 +367,8 @@ def enrich_tender_if_needed(
             session.add(tender)
             session.flush()
         except Exception as e:
+            if strict:
+                raise
             logger.warning(f"Failed to enrich tender {tender.id} details: {e}")
 
 
@@ -357,6 +376,10 @@ def _route_source_notice(
     session: Session, tender: Tender, was_created: bool, source_code: str,
     market_profiles: list[SearchProfile] | None,
 ) -> int:
+    if source_code in detail_queue.SOURCES and session.info.get("queue_details"):
+        matches = score_tender(session, tender, profiles=market_profiles)
+        detail_queue.schedule(session, tender, source_code, matches, targeted=True)
+        return matches
     if market_profiles is None:
         matches_count = score_tender(session, tender)
         enrich_tender_if_needed(session, tender, was_created, matches_count, source_code)
@@ -391,7 +414,7 @@ def ingest_goszakupki_tenders(
     scan_options = {"scan": scan} if scan is not None else {}
     if profiles is not None:
         from worker.sources.goszakupki_by import fetch_dynamic_tenders
-        searches = market_search_profiles(profiles) if market_only else profiles
+        searches = market_search_profiles(profiles, targeted=True) if market_only else profiles
         items = fetch_dynamic_tenders(searches, limit=limit, balanced=market_only, **scan_options)
     elif search_preset == "hvac-vitebsk":
         items = fetch_hvac_vitebsk_tenders(limit=limit)
@@ -424,7 +447,7 @@ def ingest_goszakupki_tenders(
         if profiles is not None:
             matches += _route_source_notice(session, tender, was_created, SOURCE_CODE, profiles if market_only else None)
 
-    if profiles is not None and not market_only:
+    if profiles is not None and not market_only and not session.info.get("queue_details"):
         run_ai_analysis_for_new_matches(session, SOURCE_CODE)
 
     if commit:
@@ -446,6 +469,7 @@ def ingest_icetrade_tenders(
     search_preset: str | None = None,
     commit: bool = True,
     market_only: bool = False,
+    scan=None,
 ) -> IngestStats:
     """Сбор тендеров с icetrade.by.
 
@@ -467,8 +491,9 @@ def ingest_icetrade_tenders(
     )
 
     if profiles is not None:
-        searches = market_search_profiles(profiles) if market_only else profiles
-        items = fetch_icetrade_dynamic(searches, limit=limit, balanced=market_only)
+        searches = market_search_profiles(profiles, targeted=True) if market_only else profiles
+        items = fetch_icetrade_dynamic(searches, limit=limit, balanced=market_only,
+                                       **({"scan": scan} if scan is not None else {}))
     elif search_preset == "hvac-vitebsk":
         items = fetch_icetrade_hvac(limit=limit)
     elif search_preset is None:
@@ -493,7 +518,7 @@ def ingest_icetrade_tenders(
         if profiles is not None:
             matches += _route_source_notice(session, tender, was_created, "icetrade_by", profiles if market_only else None)
 
-    if profiles is not None and not market_only:
+    if profiles is not None and not market_only and not session.info.get("queue_details"):
         run_ai_analysis_for_new_matches(session, "icetrade_by")
 
     if commit:
@@ -666,6 +691,29 @@ def resolve_profile_niche(profile: SearchProfile) -> str:
     return "Общий поиск тендеров без заданной отраслевой специализации"
 
 
+def _original_for_analysis(canonical, name, url, path):
+    """Reuse only an exact public file. Redirects and partial downloads fail closed."""
+    from contextlib import closing
+    from worker.document_transport import download_document
+
+    ident = document_id(name, url)
+    cached = document_cache.cached_chunks(canonical, ident)
+    stream = cached if cached is not None else download_document(SOURCE_CODE, url, BASE_URL, timeout=20)
+    with closing(stream), open(path, "wb") as target:
+        for chunk in stream:
+            target.write(chunk)
+            if target.tell() > 15 * 1024 * 1024:
+                raise ValueError("File exceeds AI download limit")
+    if cached is not None:
+        count(SOURCE_CODE, "document_cached")
+    elif document_cache.cache_ready():
+        try:
+            with open(path, "rb") as downloaded:
+                document_cache.store_document(canonical, ident, iter(lambda: downloaded.read(65536), b""))
+        except OSError:
+            logger.warning("Cannot cache verified original")
+
+
 def run_ai_analysis_for_new_matches(
     session: Session,
     source_code: str,
@@ -706,6 +754,12 @@ def run_ai_analysis_for_new_matches(
 
     analysis_matches = []
     for match in matches:
+        if source_code in detail_queue.SOURCES and session.info.get("queue_details"):
+            task = session.get(DetailTask, match.tender_id)
+            if task and not task.completed_at and task.attempts == 0 and (
+                detail_queue.recently_queued(task) and not detail_queue.imminent(match.tender)
+            ):
+                continue
         if is_ai_provider_configured(match.profile.tenant_id):
             analysis_matches.append(match)
             continue
@@ -785,6 +839,9 @@ def run_ai_analysis_for_new_matches(
                 guard = guard_for(source_code)
                 if guard:
                     guard.ensure_available()
+                    if not has_capacity(source_code):
+                        count(source_code, "ai_deferred")
+                        break
                 # Stage 1: Metadata-based relevance check
                 metadata_analysis = analyze_relevance_by_metadata(
                     title=tender.title,
@@ -819,7 +876,15 @@ def run_ai_analysis_for_new_matches(
 
                 # Stage 2: Deep check with documents
                 # 1. Fetch attachments
-                attachments = fetch_tender_attachments(tender.url)
+                attachments = None
+                if source_code in detail_queue.SOURCES:
+                    receipt = session.get(DetailTask, tender.id)
+                    if detail_queue.fresh(receipt, tender, datetime.now(timezone.utc)):
+                        stored = (tender.raw_data or {}).get("attachments")
+                        if isinstance(stored, list):
+                            attachments = stored
+                if attachments is None:
+                    attachments = fetch_tender_attachments(tender.url)
                 logger.info(f"Found {len(attachments)} attachments for tender {tender.id}")
 
                 raw_data = dict(tender.raw_data or {})
@@ -858,50 +923,54 @@ def run_ai_analysis_for_new_matches(
 
                         # Download
                         try:
-                            if source_code == "goszakupki_by":
-                                from worker.sources.goszakupki_by import build_headers, should_verify_ssl
-                                verify = should_verify_ssl()
-                                headers = build_headers()
-                            elif source_code == "butb_by":
-                                from worker.sources.butb_by import should_verify_ssl, USER_AGENT
-                                verify = should_verify_ssl()
-                                headers = {"User-Agent": USER_AGENT}
+                            canonical = original_url(source_code, tender.url, tender.external_id, raw_data)
+                            if canonical and verified_files(canonical, [att]):
+                                _original_for_analysis(canonical, file_name, file_url, local_path)
                             else:
-                                from worker.sources.icetrade_by import build_headers, should_verify_ssl
-                                verify = should_verify_ssl()
-                                headers = build_headers()
-
-                            with httpx.Client(
-                                follow_redirects=True, headers=headers, verify=verify, timeout=20,
-                                **source_proxy_options(source_code),
-                            ) as client:
-                                if guard:
-                                    guard.ensure_available()
                                 if source_code == "goszakupki_by":
-                                    warmup = client.get("https://goszakupki.by")
-                                    guard.check_response(warmup)
-                                    guard.ensure_available()
+                                    from worker.sources.goszakupki_by import build_headers, should_verify_ssl
+                                    verify = should_verify_ssl()
+                                    headers = build_headers()
                                 elif source_code == "butb_by":
-                                    client.get("https://zakupki.butb.by/")
-                            
-                                MAX_SIZE_LIMIT = 15 * 1024 * 1024
-                                with client.stream("GET", file_url) as r:
+                                    from worker.sources.butb_by import should_verify_ssl, USER_AGENT
+                                    verify = should_verify_ssl()
+                                    headers = {"User-Agent": USER_AGENT}
+                                else:
+                                    from worker.sources.icetrade_by import build_headers, should_verify_ssl
+                                    verify = should_verify_ssl()
+                                    headers = build_headers()
+
+                                with httpx.Client(
+                                    follow_redirects=True, headers=headers, verify=verify, timeout=20,
+                                    **source_client_options(source_code, "document"),
+                                ) as client:
                                     if guard:
-                                        guard.check_response(r)
-                                    r.raise_for_status()
-                                    content_length = r.headers.get("Content-Length")
-                                    if content_length and int(content_length) > MAX_SIZE_LIMIT:
-                                        raise ValueError(f"File size exceeds limit: {content_length} bytes")
-                                
-                                    total_bytes = 0
-                                    with open(local_path, "wb") as f:
-                                        for chunk in r.iter_bytes(chunk_size=8192):
-                                            if guard and not total_bytes:
-                                                guard.check_response(r, prefix=chunk)
-                                            total_bytes += len(chunk)
-                                            if total_bytes > MAX_SIZE_LIMIT:
-                                                raise ValueError("File size exceeded limit of 15 MB during download")
-                                            f.write(chunk)
+                                        guard.ensure_available()
+                                    if source_code == "goszakupki_by":
+                                        warmup = client.get("https://goszakupki.by")
+                                        guard.check_response(warmup)
+                                        guard.ensure_available()
+                                    elif source_code == "butb_by":
+                                        client.get("https://zakupki.butb.by/")
+
+                                    MAX_SIZE_LIMIT = 15 * 1024 * 1024
+                                    with client.stream("GET", file_url) as r:
+                                        if guard:
+                                            guard.check_response(r)
+                                        r.raise_for_status()
+                                        content_length = r.headers.get("Content-Length")
+                                        if content_length and int(content_length) > MAX_SIZE_LIMIT:
+                                            raise ValueError(f"File size exceeds limit: {content_length} bytes")
+
+                                        total_bytes = 0
+                                        with open(local_path, "wb") as f:
+                                            for chunk in r.iter_bytes(chunk_size=8192):
+                                                if guard and not total_bytes:
+                                                    guard.check_response(r, prefix=chunk)
+                                                total_bytes += len(chunk)
+                                                if total_bytes > MAX_SIZE_LIMIT:
+                                                    raise ValueError("File size exceeded limit of 15 MB during download")
+                                                f.write(chunk)
 
                             file_text = extract_text_from_file(local_path)
                             if file_text:
@@ -1067,6 +1136,13 @@ def check_results_for_active_tenders(
     last_selected_id = active_tenders[-1].id
     
     for tender in active_tenders:
+        code = tender.source.code
+        redis = session.info.get("results_redis")
+        retry = f"belzakupki:results:missing:{tender.id}"
+        if redis is not None and (redis.get(retry) or guard_for(code).requires_probe(redis)
+                                  or not has_capacity(code, maintenance=True)):
+            count(code, "result_skipped")
+            continue
         logger.info(f"Checking results for tender {tender.id} ({tender.url})...")
         try:
             result_data = None
@@ -1115,6 +1191,8 @@ def check_results_for_active_tenders(
                     session.flush()
                     logger.info(f"Successfully saved result for tender {tender.id}: status={tender_status}, winner={db_result.winner_name}, price={db_result.contract_price}")
             else:
+                if redis is not None:
+                    redis.set(retry, "1", ex=6 * 3600)
                 logger.info(f"No result protocol found yet for tender {tender.id} ({tender.url})")
         except SourceBlocked:
             # Leave results unresolved for the next scan after recovery.

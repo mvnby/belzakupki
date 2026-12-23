@@ -77,3 +77,8 @@ Compare `deleted.txt` (confirmed IDs) with `candidates.tsv` (preflight IDs and
 signatures). Reconcile the selected rows by ID and by source plus external
 ID before importing any missing records. Never restore over the running
 database. Backups reside on BY and share its disk failure risk.
+
+The four-FK schema requires revision `51819a5acdd3`. Pending detail checks
+protect their tender at both selection and final recheck. Completed receipts
+are cache metadata and expire with an otherwise eligible tender. The restore
+trial verifies that the pending count stays unchanged.

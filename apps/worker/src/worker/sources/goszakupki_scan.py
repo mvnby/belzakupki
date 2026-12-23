@@ -8,8 +8,11 @@ import time
 
 from loguru import logger
 
+from worker.collection_metrics import count as metric
+from worker.source_guard import SourceBlocked
 from worker.sources.base import select_search_results
 
+_CODES = {"Goszakupki": "goszakupki_by", "GIAS": "gias_by", "IceTrade": "icetrade_by"}
 PAGE_SIZE = 20
 FEED_SCAN_LIMIT = 6 * PAGE_SIZE
 GOSZAKUPKI_SCAN_LIMIT = FEED_SCAN_LIMIT
@@ -50,6 +53,7 @@ def _refresh_head(state, read_page, limit, label):
     # Keep the original head as the next pass's target. The gap may still
     # be filled after the older tail closes, so this is not a depth loss.
     if count + 1 < resume:
+        metric(_CODES.get(label), "fresh_gap")
         logger.warning("{} scan fresh gap after {} pages; coverage incomplete", label, count)
     return pages, True
 
@@ -57,11 +61,14 @@ def _refresh_head(state, read_page, limit, label):
 class OffsetScan:
     """One scheduled job. The caller saves progress only after the DB commit."""
 
+    profile_request_budget = 5
+
     def __init__(self, redis, *, key: str, label: str):
         self.redis = redis
         self.key = key
         self.label = label
         self.progress = None
+        self.interrupted = False
 
     def save(self) -> None:
         if self.progress is not None:
@@ -70,6 +77,7 @@ class OffsetScan:
     def collect(self, searches, read_page, *, limit: int, balanced: bool) -> list[dict]:
         """Rotate whole pages between searches; never checkpoint a truncated page."""
         self.progress = None
+        self.interrupted = False
         if limit < PAGE_SIZE:
             raise ValueError("Scheduled scan must allow at least one full page")
         raw = self.redis.get(self.key)
@@ -85,7 +93,7 @@ class OffsetScan:
         seen = set()
         # At most two extra requests beyond the usual first page of each
         # profile term. For the global feed, six pages cover a half-hour burst.
-        budget = len(queries) + 2 if queries != [None] else FEED_SCAN_LIMIT // PAGE_SIZE
+        budget = min(self.profile_request_budget, len(queries) + 2) if queries != [None] else FEED_SCAN_LIMIT // PAGE_SIZE
         fresh_feed = queries == [None]
         last_gap = previous.get("last_gap") if fresh_feed else None
         if (fresh_feed and states[keys[0]].get("page", 1) > 1
@@ -110,12 +118,22 @@ class OffsetScan:
             key = keys[index]
             state = states[key]
             page = state.get("page", 1)
-            rows, has_next = read_page(queries[index], page)
+            try:
+                rows, has_next = read_page(queries[index], page)
+            except SourceBlocked:
+                # A profile can keep already validated whole pages. Do not
+                # checkpoint the failed page or stamp the profile successful.
+                if fresh_feed or not pages:
+                    raise
+                self.interrupted = True
+                start = index
+                queue.appendleft(index)
+                break
             budget -= 1
             if len(rows) > PAGE_SIZE:
                 raise RuntimeError(f"Unexpected {self.label} page size")
             ids = [row["external_id"] for row in rows]
-            if ids and last_page.get(key) == ids:
+            if ids and page > 1 and (last_page.get(key) == ids or state.get("head") == ids):
                 raise RuntimeError(f"{self.label} pagination returned the same page twice")
             last_page[key] = ids
             pages.append(rows)
@@ -136,11 +154,13 @@ class OffsetScan:
                 queue.append(index)
             else:
                 if has_next and not reached and anchor:
+                    metric(_CODES.get(self.label), "lost_overlap")
                     logger.warning("{} scan lost overlap after {} pages; coverage incomplete", self.label, page)
                     if fresh_feed:
                         last_gap = int(time.time())
                 states[key] = {"anchor": head}
         if queue:
+            metric(_CODES.get(self.label), "scan_deferred", len(queue))
             logger.info("{} scan deferred {} searches to the next job", self.label, len(queue))
         self.progress = {"queries": states, "next": start}
         if last_gap is not None:

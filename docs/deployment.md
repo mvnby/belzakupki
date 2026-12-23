@@ -292,3 +292,52 @@ The [BY retention timer](../ops/retention/README.md) runs independently of
 Compose. It shares the deployment lock above. Before changing the PostgreSQL
 image, database identity, mirror references or incoming tender foreign keys,
 review and rehearse the retention job against the new schema as well.
+
+## Scheduled collection and coverage
+
+Revision `51819a5acdd3` adds a durable detail queue. Save a database backup
+before deployment. The retention scripts have a strict incoming FK check.
+Install the matching [retention files](../ops/retention/README.md) under the
+shared lock after migration. Run the rehearsal without `--apply`. A rollback
+to older application code can leave this additive table and these retention
+scripts installed. Do not downgrade the schema with queued work.
+
+Scheduled Goszakupki and IceTrade profile searches rotate whole pages, up to
+five and three page requests respectively and 60 distinct rows per pass.
+The nationwide isolated HVAC market interleaves its original terms with
+equipment, service and OKRB searches. Regional profiles keep their regions.
+A successful batch does not mean every term was searched. For example, 25
+queries with three pages per job require at least nine successful jobs to
+visit all terms. A partial profile denial saves validated pages and resumes
+from the failing query. The independent global feeds remain enabled.
+
+Listing matches, profile hits and ambiguous headings enter the detail queue.
+A stable 1% sample of remaining IDs checks for missed lots. Every three
+minutes the single worker can verify up to three cards per site, including
+an oldest waiting item. Failed checks wait for retry. A complete unchanged
+snapshot can be reused for 24 hours. An absent protocol waits six hours.
+New background operations check combined HTTP traffic over the current
+and previous five minute buckets. Details and AI yield at eight requests,
+recovery and results at twelve. These are admission thresholds, not site
+quotas. In-flight work, search and interactive downloads can exceed them.
+Source guards and single-probe recovery still apply.
+
+Run on BY without contacting the procurement sites.
+
+```sh
+docker exec belzakupki-worker-1 python -m worker.collection_metrics --hours 48
+docker exec belzakupki-worker-1 python -m worker.collection_metrics --hours 24 --hourly
+```
+
+The report compares completed UTC hours with an equal preceding window.
+Use `--until YYYY-MM-DDTHH:00` for repeatable windows. Database cohorts count
+newly saved cards and their current market matches. Redis holds 14 days of
+counters. Compare HTTP rates only over instrumented hours. Zero observed
+hours means unknown traffic. HLL estimates repeated URLs excluding warmups.
+A search blocked by the local guard is not a new denial. Inspect
+`access_events`, `denied_403`, `denied_429`, `denied_verification`,
+`observed_pause_seconds`, `partial_search`, `scan_deferred`, `fresh_gap`,
+`lost_overlap`, `queue_now`, `detail_expired`, `lot_only_match`,
+`sample_checked` and `sample_matched`. Sample checks include partial retries.
+Any sample match warrants reviewing the filter. Counts cannot establish
+complete coverage during outages or quantify notices never listed.

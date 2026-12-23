@@ -8,6 +8,9 @@ from redis import Redis
 from rq import get_current_job
 
 from worker.source_guard import SourceBlocked
+from worker.sources.icetrade_by import IcetradeScan
+from worker.collection_metrics import count
+from worker.detail_queue import drain
 from worker.source_health import deferred_key, record_search
 from worker.sources.gias_by import GiasScan
 from worker.sources.goszakupki_scan import FEED_SCAN_LIMIT, GOSZAKUPKI_PROFILE_LIMIT, GOSZAKUPKI_SCAN_LIMIT, GoszakupkiScan
@@ -16,6 +19,7 @@ from belzakupki_db.session import SessionLocal
 from belzakupki_db.models import SearchProfile
 from belzakupki_db.integration_scope import isolated_market_profile_ids
 from worker.ingest import (
+    IngestStats,
     get_pending_ai_analysis_max_id,
     get_pending_results_max_id,
     ingest_butb_tenders,
@@ -67,6 +71,7 @@ def _raise_stage_failures(failures: list[str]) -> None:
 def _ingest_sources(session, *, profiles, market_only: bool = False) -> tuple[list[str], bool]:
     failures: list[str] = []
     deferred = False
+    session.info["queue_details"] = True
     profile_id = profiles[0].id if profiles else None
     redis = get_redis()
     job = get_current_job()
@@ -86,18 +91,23 @@ def _ingest_sources(session, *, profiles, market_only: bool = False) -> tuple[li
             limit = GOSZAKUPKI_SCAN_LIMIT if profiles is None else GOSZAKUPKI_PROFILE_LIMIT
             scan = GoszakupkiScan(redis, profiles, market_only=market_only)
             options["scan"] = scan
+        elif source_code == "icetrade_by" and profiles is not None:
+            limit = 60
+            scan = IcetradeScan(redis, profiles, market_only=market_only)
+            options["scan"] = scan
         elif source_code == "gias_by" and profiles is None:
             limit = FEED_SCAN_LIMIT
             scan = GiasScan(redis)
             options["scan"] = scan
         try:
-            ingest(session, profiles=profiles, limit=limit, commit=False, **options)
+            stats = ingest(session, profiles=profiles, limit=limit, commit=False, **options)
             session.commit()
             if scan is not None:
                 scan.save()
         except SourceBlocked:
             session.rollback()
             deferred = True
+            count(source_code, "search_blocked")
             record_search(redis, source_code, profile_id, "blocked")
             logger.warning("RQ Worker: {} paused, continuing other sources", source_code)
         except Exception as exc:
@@ -106,6 +116,16 @@ def _ingest_sources(session, *, profiles, market_only: bool = False) -> tuple[li
             record_search(redis, source_code, profile_id, "failed")
             logger.exception("RQ Worker: stage ingest:{} failed; continuing independent work", source_code)
         else:
+            if isinstance(stats, IngestStats):
+                count(source_code, "candidates", stats.fetched)
+                count(source_code, "created", stats.created)
+                count(source_code, "matches", stats.matches)
+            if scan is not None and scan.interrupted is True:
+                deferred = True
+                count(source_code, "partial_search")
+                record_search(redis, source_code, profile_id, "blocked")
+                continue
+            count(source_code, "search_ok")
             record_search(redis, source_code, profile_id, "ok")
             if job:
                 completed.append(source_code)
@@ -237,6 +257,11 @@ def run_profile_task_job(profile_id: int) -> None:
         session.commit()
 
 
+def run_detail_task_job() -> None:
+    with SessionLocal() as session:
+        drain(session, get_redis())
+
+
 def run_results_check_task_job() -> None:
     """Attempt at most one small chunk; persist its cursor only after DB commit."""
     redis = get_redis()
@@ -253,6 +278,7 @@ def run_results_check_task_job() -> None:
             progress["next_scan_at"] = int(time.time()) + RESULTS_SCAN_INTERVAL_SECONDS
             save_results_progress(redis, progress)
             return
+        session.info["results_redis"] = redis
         batch = check_results_for_active_tenders(
             session,
             after_id=progress["after_id"],

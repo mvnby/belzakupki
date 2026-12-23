@@ -20,16 +20,17 @@ CREATE TEMP TABLE saved_refs (id integer, url text);
 
 CREATE PROCEDURE pg_temp.check_schema() LANGUAGE plpgsql AS $$
 BEGIN
-    IF (SELECT count(*) <> 3 OR count(DISTINCT conrelid) FILTER (
+    IF (SELECT count(*) <> 4 OR count(DISTINCT conrelid) FILTER (
             WHERE conrelid IN ('public.tender_matches'::regclass,
                                 'public.tender_documents'::regclass,
-                                'public.tender_results'::regclass)
+                                'public.tender_results'::regclass,
+                                'public.detail_tasks'::regclass)
               AND convalidated
               AND conkey = ARRAY[(SELECT attnum FROM pg_attribute
                                   WHERE attrelid = c.conrelid AND attname = 'tender_id')]
               AND confkey = ARRAY[(SELECT attnum FROM pg_attribute
                                    WHERE attrelid = c.confrelid AND attname = 'id')]
-        ) <> 3
+        ) <> 4
         FROM pg_constraint c
         WHERE confrelid = 'public.tenders'::regclass AND contype = 'f')
     THEN
@@ -81,5 +82,6 @@ WHERE t.deadline_at IS NOT NULL AND t.created_at IS NOT NULL AND t.updated_at IS
   AND NOT EXISTS (SELECT FROM public.tender_matches m WHERE m.tender_id = t.id)
   AND NOT EXISTS (SELECT FROM public.tender_documents d WHERE d.tender_id = t.id)
   AND NOT EXISTS (SELECT FROM public.tender_results r WHERE r.tender_id = t.id)
+  AND NOT EXISTS (SELECT FROM public.detail_tasks q WHERE q.tender_id = t.id AND q.completed_at IS NULL)
   AND NOT EXISTS (SELECT FROM saved_refs x WHERE x.id = t.id)
   AND NOT EXISTS (SELECT FROM saved_refs x WHERE x.url = pg_temp.ref(t.url));

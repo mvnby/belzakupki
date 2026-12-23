@@ -44,7 +44,7 @@ def job(tmp_path, monkeypatch):
             return state.outcome
         assert target == "trial"
         if query == weekly.COUNTS:
-            return b"2|3|4|5|6|7" if not hasattr(state, "trial_query") else b"1|3|4|5|6|7"
+            return b"2|3|4|5|6|7|8" if not hasattr(state, "trial_query") else b"1|3|4|5|6|7|8"
         if b"DELETE FROM public.tenders" in query:
             state.trial_query = query
             return state.trial_ids

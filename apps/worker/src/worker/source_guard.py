@@ -9,6 +9,8 @@ from uuid import uuid4
 import httpx
 from redis import Redis
 
+from worker.collection_metrics import denied, recovered
+
 
 PAUSE_SECONDS = 3600
 
@@ -100,6 +102,7 @@ class SourceGuard:
             pipe.delete(self._pending, self._cooldown)
 
         _redis().transaction(release, self._cooldown)
+        recovered(self.source)
 
     def check_response(self, response: httpx.Response, *, prefix: bytes | None = None) -> None:
         """Check HTML and streamed downloads without reading an unbounded body."""
@@ -121,6 +124,7 @@ class SourceGuard:
             pipe.set(self._pending, 1)
             pipe.set(self._cooldown, "blocked", ex=PAUSE_SECONDS)
             pipe.execute()
+        denied(self.source, response)
         raise SourceBlocked(f"{self.source} access suspended after {reason}")
 
 
