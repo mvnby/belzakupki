@@ -22,7 +22,7 @@ KEEP = 8
 GIB = 1024**3
 COUNTS = b"""SELECT (SELECT count(*) FROM tenders), (SELECT count(*) FROM tender_matches),
  (SELECT count(*) FROM tender_documents),(SELECT count(*) FROM tender_results),
- (SELECT count(*) FROM notification_logs),(SELECT count(*) FROM tender_chat_history);"""
+ (SELECT count(*) FROM detail_tasks WHERE completed_at IS NULL), (SELECT count(*) FROM notification_logs),(SELECT count(*) FROM tender_chat_history);"""
 
 
 def require(ok, message):
@@ -123,7 +123,7 @@ def trial(image, path, asof):
         removed = sql(trial_db, asof, query).splitlines()
         require(removed == ids, "trial did not remove the exact candidate set")
         after = list(map(int, sql(trial_db, asof, COUNTS).split(b"|")))
-        require(len(before) == 6 and after == [before[0] - len(ids), *before[1:]],
+        require(len(before) == 7 and after == [before[0] - len(ids), *before[1:]],
                 "trial changed related rows")
         print(f"Restored {before[0]} tenders, verified {len(ids)} candidates", flush=True)
         return rows, query, set(ids)

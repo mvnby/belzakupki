@@ -42,3 +42,16 @@ def source_proxy_options(source_code: str) -> dict:
             raise httpx.RequestError("Unexpected procurement proxy destination", request=request)
 
     return {"proxy": proxy, "event_hooks": {"request": [check_origin]}}
+
+
+def source_client_options(source_code: str, operation: str | None = None) -> dict:
+    """Observe direct and proxied requests after the destination has been validated."""
+    options = source_proxy_options(source_code)
+    if source_code in _ROUTES:
+        from worker.collection_metrics import request_hooks
+        from worker.load_control import record_request
+        begin, headers = request_hooks(source_code, operation)
+        hooks = options.setdefault("event_hooks", {})
+        hooks.setdefault("request", []).extend([lambda _: record_request(source_code), begin])
+        hooks.setdefault("response", []).append(headers)
+    return options

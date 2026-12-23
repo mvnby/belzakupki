@@ -13,6 +13,7 @@ from sqlalchemy.orm import Session
 
 from belzakupki_db.models import SearchProfile, Tender, TenderMatch, TenderSource
 from worker import document_cache
+from worker.load_control import has_capacity
 from worker.document_transport import download_document
 from worker.ingest import make_json_serializable
 from worker.source_guard import SourceBlocked, guard_for
@@ -115,6 +116,8 @@ class Recovery:
         self.remaining = {"gias": 6, "pages": 8, "files": 12}
 
     def _take(self, kind, active):
+        if kind != "gias" and not has_capacity(GOS, maintenance=True):
+            return False
         floor = {"gias": 1, "pages": 2, "files": 2}[kind] if active else 0
         if self.remaining[kind] <= floor or monotonic() - self.started >= (65 if active else 90):
             return False

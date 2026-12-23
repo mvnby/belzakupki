@@ -114,7 +114,7 @@ def test_scheduler_queues_fresh_work_before_maintenance(monkeypatch):
     monkeypatch.setattr(scheduler.time, 'sleep', MagicMock(side_effect=KeyboardInterrupt))
     with pytest.raises(KeyboardInterrupt):
         scheduler.run_scheduler(redis=redis)
-    assert [call.kwargs['key'] for call in enqueue.call_args_list] == ['global-ingest', 'profile-7', 'results-check']
+    assert [call.kwargs['key'] for call in enqueue.call_args_list] == ['global-ingest', 'profile-7', 'details', 'results-check']
 
 
 def test_corrupt_progress_fails_closed():

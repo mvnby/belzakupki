@@ -5,17 +5,19 @@ from dataclasses import dataclass
 import os
 import random
 import time
-from urllib.parse import urlencode, urljoin
+from urllib.parse import parse_qs, urlencode, urljoin, urlsplit
 
 from loguru import logger
 import httpx
 from bs4 import BeautifulSoup
 from tenacity import retry, stop_after_attempt, wait_exponential, retry_if_exception
 
+from worker.collection_metrics import result_requests
 from worker.source_guard import SourceBlocked, guard_for
-from worker.sources.proxy import source_proxy_options
+from worker.sources.proxy import source_client_options
 from worker.sources.base import extract_external_id, normalize_html_text, select_search_results
 from worker.sources.canonical import normalize_procurement_url, tender_canonical_url
+from worker.sources.goszakupki_scan import OffsetScan, PAGE_SIZE
 from worker.sources.region_codes import ICETRADE_REGION_MAP, map_regions
 
 _GUARD = guard_for("icetrade_by")
@@ -89,7 +91,7 @@ def _create_client(verify_ssl: bool) -> httpx.Client:
         follow_redirects=True,
         timeout=15,
         verify=verify_ssl,
-        **source_proxy_options("icetrade_by"),
+        **source_client_options("icetrade_by"),
     )
 
 
@@ -193,13 +195,13 @@ def build_search_url(search: IcetradeSearch | None, page: int | None = None) -> 
 
 
 def parse_tenders_html(
-    html: str,
+    html: str | BeautifulSoup,
     *,
     limit: int | None = None,
     base_url: str = BASE_URL,
     search: IcetradeSearch | None = None,
 ) -> list[dict]:
-    soup = BeautifulSoup(html, "lxml")
+    soup = BeautifulSoup(html, "lxml") if isinstance(html, str) else html
     tenders: list[dict] = []
 
     # Находим таблицу с тендерами
@@ -298,18 +300,62 @@ def fetch_tenders(
     return tenders
 
 
+class IcetradeScan(OffsetScan):
+    """Rotate scheduled profile queries, checkpointing only after DB commit."""
+
+    profile_request_budget = 3
+
+    def __init__(self, redis, profiles, *, market_only: bool = False):
+        scope = ",".join(sorted(f"{p.tenant_id}:{p.id}" for p in profiles))
+        key = f"belzakupki:icetrade:scan:v1:{int(market_only)}:{scope}"
+        super().__init__(redis, key=key, label="IceTrade")
+
+
+def _scan_page(client, search: IcetradeSearch, page: int):
+    response = _execute_request(client, "GET", build_search_url(search, page))
+    soup = BeautifulSoup(response.text, "lxml")
+    active = soup.select_one(".pagination .active, [aria-current=page]")
+    if active and active.get_text(strip=True).isdigit() and int(active.get_text(strip=True)) != page:
+        raise RuntimeError("Unexpected IceTrade page number")
+    table = soup.select_one("table#auctions-list")
+    if table is None:
+        raise RuntimeError("Unexpected IceTrade listing")
+    rows = parse_tenders_html(soup, search=search)
+    expected = [tr for tr in table.select("tr") if not tr.find("th") and len(tr.find_all("td")) >= 6]
+    if len(expected) != len(rows):
+        raise RuntimeError("Incomplete IceTrade listing")
+    # Use pagination links only as signals. Rebuild the next URL locally,
+    # retaining the search filters and never following an external href.
+    links = soup.select("a[href]")
+    for link in links:
+        target = urlsplit(urljoin(URL, link["href"]))
+        if (target.path == "/search/auctions" and target.netloc == "icetrade.by"
+                and parse_qs(target.query).get("p") == [str(page + 1)]):
+            if len(rows) != PAGE_SIZE:
+                raise RuntimeError("Short IceTrade listing with a next page")
+            return rows, True
+    return rows, False
+
+
 def fetch_tenders_for_searches(
     searches: Iterable[IcetradeSearch],
     *,
     limit: int | None = None,
     verify_ssl: bool | None = None,
     balanced: bool = False,
+    scan: IcetradeScan | None = None,
 ) -> list[dict]:
     verify = should_verify_ssl() if verify_ssl is None else verify_ssl
     if balanced:
         searches = dict.fromkeys(searches)
 
     with _create_client(verify) as client:
+        if scan is not None:
+            return scan.collect(
+                searches, lambda search, page: _scan_page(client, search, page),
+                limit=3 * PAGE_SIZE if limit is None else limit, balanced=balanced,
+            )
+
         def pages():
             for search in searches:
                 response = _execute_request(client, "GET", build_search_url(search))
@@ -351,6 +397,8 @@ def build_dynamic_searches(profiles: Iterable[Any]) -> list[IcetradeSearch]:
             searches.append(IcetradeSearch(okrb=okrb, regions=regions))
             
         # 2. Поиски по ключевым словам (как дополнение)
+        if regions and not profile.keywords and not okrb_codes:
+            searches.append(IcetradeSearch(regions=regions))
         for kw in (profile.keywords or []):
             searches.append(IcetradeSearch(text=kw, regions=regions))
     
@@ -365,12 +413,14 @@ def fetch_dynamic_tenders(
     *,
     verify_ssl: bool | None = None,
     balanced: bool = False,
+    scan: IcetradeScan | None = None,
 ) -> list[dict]:
     return fetch_tenders_for_searches(
         build_dynamic_searches(profiles),
         limit=limit,
         verify_ssl=verify_ssl,
         balanced=balanced,
+        scan=scan,
     )
 
 
@@ -384,26 +434,22 @@ def fetch_tender_attachments(
     with _create_client(verify) as client:
         response = _execute_request(client, "GET", tender_url)
         
-        soup = BeautifulSoup(response.text, "html.parser")
-        attachments = []
-        
-        for link in soup.find_all("a", href=True):
-            href = link["href"]
-            if "/getFile/" in href:
-                file_url = urljoin(tender_url, href)
-                if "/getFile/" in file_url:
-                    file_url = file_url.replace("/getFile/", "/download/")
-                file_name = normalize_html_text(link.get_text("", strip=False)) or href.split("/")[-1]
-                attachments.append({
-                    "name": file_name,
-                    "url": file_url,
-                })
-        return attachments
+        return attachments_from_page(BeautifulSoup(response.text, "html.parser"), tender_url)
 
 
-def parse_tender_details_html(html: str) -> dict[str, Any]:
-    soup = BeautifulSoup(html, "html.parser")
-    
+def attachments_from_page(soup: BeautifulSoup, tender_url: str) -> list[dict[str, str]]:
+    attachments = []
+    for link in soup.find_all("a", href=True):
+        href = link["href"]
+        if "/getFile/" in href:
+            file_url = urljoin(tender_url, href).replace("/getFile/", "/download/")
+            file_name = normalize_html_text(link.get_text("", strip=False)) or href.split("/")[-1]
+            attachments.append({"name": file_name, "url": file_url})
+    return attachments
+
+
+def parse_tender_details_html(html: str | BeautifulSoup) -> dict[str, Any]:
+    soup = BeautifulSoup(html, "html.parser") if isinstance(html, str) else html
     contacts = {"name": "", "phone": "", "email": ""}
     delivery_terms = ""
     payment_terms = ""
@@ -563,7 +609,12 @@ def fetch_tender_details(
     verify = should_verify_ssl() if verify_ssl is None else verify_ssl
     with _create_client(verify) as client:
         response = _execute_request(client, "GET", tender_url)
-        return parse_tender_details_html(response.text)
+        soup = BeautifulSoup(response.text, "html.parser")
+        attachments = attachments_from_page(soup, tender_url)
+        # A redirect to a listing or a blank body must not cache an empty card.
+        if soup.select_one("#auctions-list") or (not attachments and not soup.select_one("table tr td")):
+            raise RuntimeError("Unexpected IceTrade detail page")
+        return {**parse_tender_details_html(soup), "attachments": attachments}
 
 
 def parse_tender_result_html(html: str) -> dict[str, Any] | None:
@@ -705,6 +756,7 @@ def parse_tender_result_html(html: str) -> dict[str, Any] | None:
     }
 
 
+@result_requests()
 def fetch_tender_result(
     tender_url: str,
     *,

@@ -193,3 +193,17 @@ def test_new_mirror_during_preparation_protects_original(retention_db):
     """
     assert _run(db, manifest, after_snapshot=edits) == ""
     assert _ids(db) == [1, 2, 3, 4]
+
+
+def test_pending_work_is_protected_but_completed_receipt_expires_with_tender(retention_db):
+    from belzakupki_db.models import DetailTask
+    with Session(retention_db) as session:
+        session.add_all([_tender(1), _tender(2)])
+        session.flush()
+        for ident in (1, 2):
+            session.add(DetailTask(tender_id=ident, queued_at=OLD, ready_at=OLD, priority=1,
+                                   attempts=0, revision="v", completed_at=OLD if ident == 2 else None))
+        session.commit()
+    manifest = _run(retention_db)
+    assert _run(retention_db, manifest) == "2\n"
+    assert _ids(retention_db) == [1]

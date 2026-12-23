@@ -8,7 +8,7 @@ SET LOCAL statement_timeout = '30s';
 -- Readers can continue. Wait at most two seconds per lock. All subsequent
 -- eligibility checks see changes committed before these locks were granted.
 LOCK TABLE public.tender_sources, public.tenders, public.tender_matches,
-           public.tender_documents, public.tender_results IN SHARE ROW EXCLUSIVE MODE;
+           public.tender_documents, public.tender_results, public.detail_tasks IN SHARE ROW EXCLUSIVE MODE;
 CALL pg_temp.check_schema();
 -- Only add protections, even if an old URL disappeared in the meantime.
 CALL pg_temp.add_refs();

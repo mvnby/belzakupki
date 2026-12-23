@@ -85,6 +85,7 @@ def run_scheduler(*, redis: Redis | None = None) -> None:
     )
     queue = Queue("default", connection=connection)
     last_global_enqueue = 0.0
+    last_details = 0.0
 
     logger.info(
         "Scheduler producer started (poll={}s, max_pending={})",
@@ -138,6 +139,10 @@ def run_scheduler(*, redis: Redis | None = None) -> None:
                     )
                     # ``last_run_at`` is intentionally untouched here. The RQ
                     # job stamps it only after the complete pipeline succeeds.
+            if now_ts - last_details >= 180 and enqueue_scheduled_job(
+                queue, key="details", function="worker.tasks.run_detail_task_job",
+            ):
+                last_details = now_ts
             # Maintenance goes behind fresh collection and profile work.
             # The durable next_scan_at also spaces chunks within each pass.
             if results_check_due(connection, now_ts):

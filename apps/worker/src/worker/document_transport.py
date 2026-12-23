@@ -6,7 +6,7 @@ from urllib.parse import urljoin, urlparse
 import httpx
 
 from worker.source_guard import guard_for, invalid_document_prefix
-from worker.sources.proxy import source_proxy_options
+from worker.sources.proxy import source_client_options
 
 DOCUMENT_DOWNLOAD_MAX_BYTES = 25 * 1024 * 1024
 DOCUMENT_DOWNLOAD_MAX_REDIRECTS = 3
@@ -74,7 +74,7 @@ def download_document(source_code: str, source_url: str, source_base_url: str, *
     headers, verify_ssl, warmup_url = settings or _provider_download_settings(source_code)
     with httpx.Client(
         follow_redirects=False, headers=headers, timeout=timeout, verify=verify_ssl,
-        **source_proxy_options(source_code),
+        **source_client_options(source_code, "document"),
     ) as client:
         if warmup_url:
             warmup = client.get(warmup_url)

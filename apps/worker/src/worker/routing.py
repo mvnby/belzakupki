@@ -2,6 +2,7 @@ from loguru import logger
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 from belzakupki_db.models import Tender
+from worker import detail_queue
 from worker.ingest import score_tender, enrich_tender_if_needed
 from worker.resource_limits import positive_int_env
 
@@ -49,9 +50,11 @@ def run_local_profile_routing(session: Session, *, through_id: int | None = None
         # score_tender проверяет по всем активным профилям и возвращает количество совпадений
         matches_count = score_tender(session, tender)
         
-        if matches_count > 0:
-            matched_count += matches_count
-            source_code = tender.source.code if tender.source else "goszakupki_by"
+        matched_count += matches_count
+        source_code = tender.source.code if tender.source else "goszakupki_by"
+        if session.info.get("queue_details") and source_code in detail_queue.SOURCES:
+            detail_queue.schedule(session, tender, source_code, matches_count)
+        elif matches_count > 0:
             matched_tenders.append((tender.id, matches_count, source_code))
             
         tender.is_matched_checked = True
