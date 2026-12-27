@@ -48,7 +48,7 @@ _HVAC_GROUPS = (
 _HVAC_TERMS = tuple(term for group in zip_longest(*_HVAC_GROUPS) for term in group if term)
 
 
-def _climate_market(profile: SearchProfile) -> bool:
+def climate_market(profile: SearchProfile) -> bool:
     # Only the existing nationwide, multi-discipline market opts in.
     # A regional contractor or a narrowly scoped equipment buyer must not
     # inherit the wider vocabulary even if they also use market collection.
@@ -58,17 +58,22 @@ def _climate_market(profile: SearchProfile) -> bool:
     return {"кондиционер", "сплит система", "вентиляция", "холодильное оборудование"} <= terms
 
 
+# Local scoring only. Keep the network search rotation unchanged.
+_LOCAL_HVAC = ("холодоснабжение", "фреоновая система", "камера охлаждения",
+               "вентиляционная система", "вентиляционный канал")
+
+
 @lru_cache(maxsize=32)
 def _climate_keywords(keywords: tuple[str, ...]) -> tuple[str, ...]:
     # Equivalent inflections must not inflate a match score.
     words = {}
-    for term in market_keywords([*keywords, *_HVAC_TERMS]):
+    for term in market_keywords([*keywords, *_HVAC_TERMS, *_LOCAL_HVAC]):
         words.setdefault(normalise_for_matching(term), term)
     return tuple(words.values())
 
 
 def market_scoring_keywords(profile: SearchProfile) -> list[str]:
-    if not _climate_market(profile):
+    if not climate_market(profile):
         return market_keywords(profile.keywords)
     return list(_climate_keywords(tuple(profile.keywords)))
 
@@ -90,7 +95,7 @@ def market_search_profiles(
     """Expand source queries without modifying a persisted profile or its score."""
     for profile in profiles:
         terms = _search_terms(profile.keywords or [])
-        if not targeted or not _climate_market(profile):
+        if not targeted or not climate_market(profile):
             yield MarketSearch(keywords=terms, regions=profile.regions, categories=profile.categories)
             continue
 

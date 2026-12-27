@@ -202,3 +202,167 @@ def test_gias_inventory_does_not_prove_native_page_was_checked(pair):
     recovery.recover(session, redis)
     assert original.raw_data["original_inventory_complete"] is False
     assert mirror.raw_data["original_inventory_complete"] is False
+
+
+def _queued_pair(pair, monkeypatch):
+    from belzakupki_db.models import DetailTask
+    from worker import detail_queue
+    session, redis, card, mirror = pair
+    monkeypatch.delenv("REDIS_URL", raising=False)
+    market = mirror.matches[0].profile
+    market.keywords = ["equipment"]
+    other = SearchProfile(name="CRM", keywords=["equipment"])
+    session.add(other)
+    session.flush()
+    monkeypatch.setenv("INTEGRATION_MARKET_PROFILE_IDS", str(market.id))
+    monkeypatch.setenv("INTEGRATION_PROFILE_IDS", str(other.id))
+    detail_queue.schedule(session, card, GOS, 0, targeted=True)
+    session.commit()
+    fetch = Mock(side_effect=SourceBlocked())
+    monkeypatch.setattr(recovery.goszakupki_by, "fetch_tender_details", fetch)
+    return session.get(DetailTask, card.id), fetch
+
+
+@pytest.mark.parametrize("blocked", [False, True])
+def test_local_lots_score_only_market_without_http_or_claiming_complete_files(pair, monkeypatch, blocked):
+    from worker import detail_queue
+    session, redis, card, mirror = pair
+    redis.blocked = blocked
+    task, fetch = _queued_pair(pair, monkeypatch)
+    mirror.raw_data = {**mirror.raw_data, "contacts": {"email": "other@example.org"},
+                       "estimated_value": 120, "delivery_terms": "Minsk",
+                       "attachments": [{**ATT, "url": FILE.replace("123", "124")}]}
+    mirror.deadline_at = mirror.deadline_at.replace(second=59)
+    session.commit()
+    metrics = Mock()
+    monkeypatch.setattr(detail_queue, "count", metrics)
+    detail_queue.drain(session, redis)
+    fetch.assert_not_called()
+    assert task.completed_at and task.attempts == 0
+    assert card.raw_data["lot_inventory_complete"]
+    assert card.raw_data["original_inventory_complete"] is False
+    assert card.raw_data["attachments"] == [ATT]
+    assert card.raw_data["contacts"] == {"phone": "111"}
+    assert card.raw_data["estimated_value"] == 120
+    assert card.raw_data["delivery_terms"] == "Minsk"
+    assert [row.profile_id for row in card.matches] == [mirror.matches[0].profile_id]
+    metrics.assert_any_call(GOS, "detail_from_gias")
+    metrics.assert_any_call(GOS, "lot_only_match", 1)
+
+
+@pytest.mark.parametrize("case", ["changed", "stale", "deadline", "id", "kind", "conflict", "disabled",
+                                  "closed", "cancelled", "duplicate"])
+def test_unconfirmed_or_stale_gias_snapshot_keeps_task_pending(pair, monkeypatch, case):
+    from worker import detail_queue
+    session, redis, card, mirror = pair
+    task, fetch = _queued_pair(pair, monkeypatch)
+    stamp = datetime.now(timezone.utc)
+    if case == "changed":
+        card.raw_data = {**card.raw_data, "listing_changed_at": stamp.isoformat()}
+        mirror.raw_data = {**mirror.raw_data, "gias_detail_checked_at": (stamp - timedelta(minutes=5)).isoformat()}
+    elif case == "stale":
+        mirror.raw_data = {**mirror.raw_data, "gias_detail_checked_at": (stamp - timedelta(days=2)).isoformat()}
+    elif case == "deadline":
+        mirror.deadline_at += timedelta(minutes=1)
+    elif case == "id":
+        mirror.external_id = "457"
+    elif case == "kind":
+        card.url = KEY.replace("auction", "request")
+    elif case == "conflict":
+        mirror.raw_data = {**mirror.raw_data, "canonical_reference_verified": KEY.replace("123", "124")}
+    elif case == "closed":
+        card.status = "closed"
+    elif case == "cancelled":
+        mirror.status = "Отменена"
+    elif case == "disabled":
+        mirror.source.is_active = False
+    else:
+        provider = dict(PROVIDER, purchaseGiasId="458")
+        data = make_json_serializable(map_gias_tender(provider, provider))
+        session.add(Tender(source=mirror.source, external_id="458", url=data["url"],
+                           title="Duplicate", deadline_at=mirror.deadline_at, raw_data=data))
+    session.commit()
+    detail_queue.drain(session, redis)
+    fetch.assert_not_called()
+    assert task.completed_at is None and not task.attempts
+    assert "attachments" not in card.raw_data and not card.matches
+    redis.blocked = False
+    detail_queue.drain(session, redis)
+    fetch.assert_called_once_with(card.url)
+    assert task.completed_at is None
+
+
+@pytest.mark.parametrize("change", [{"gias_detail_complete": False}, {"lot_inventory_complete": False},
+                                     {"lots": [{"number": "1", "name": ""}]},
+                                     {"lots": [{"number": "1", "name": "Unverified"}]}])
+def test_partial_gias_files_survive_native_denial_without_completing_task(pair, monkeypatch, change):
+    from worker import detail_queue
+    session, redis, card, mirror = pair
+    redis.blocked = False
+    task, fetch = _queued_pair(pair, monkeypatch)
+    mirror.raw_data = {**mirror.raw_data, **change}
+    session.commit()
+    detail_queue.drain(session, redis)
+    fetch.assert_called_once_with(card.url)
+    assert task.completed_at is None
+    assert card.raw_data["attachments"] == [ATT]
+    assert not card.raw_data["original_inventory_complete"]
+    assert not card.raw_data.get("lots") and not card.matches
+
+
+def test_native_recovery_uses_unmatched_gias_before_requesting_inventory(pair, monkeypatch):
+    session, redis, card, mirror = pair
+    redis.blocked = False
+    mirror.matches[0].tender = card
+    session.commit()
+    monkeypatch.setattr(recovery.document_cache, "cache_ready", lambda: False)
+    stats = recovery.recover(session, redis)
+    assert stats["from_gias"] == 1 and not stats["errors"]
+    recovery.goszakupki_by.fetch_tender_html.assert_not_called()
+    assert card.raw_data["lot_inventory_complete"]
+    assert card.raw_data["attachments"] == [ATT]
+    assert not card.raw_data["original_inventory_complete"]
+    assert not mirror.matches
+
+
+def test_offline_cursor_reaches_late_mirror_without_postponing_urgent_work(pair, monkeypatch):
+    from worker import detail_queue
+    from belzakupki_db.models import DetailTask
+    session, redis, card, mirror = pair
+    task, fetch = _queued_pair(pair, monkeypatch)
+    card.external_id = "999"
+    card.url = KEY.replace("123", "999")
+    for number in [*range(500, 530), 123]:
+        row = Tender(source=card.source, title="Original", external_id=str(number),
+                     url=KEY.replace("123", str(number)), deadline_at=card.deadline_at)
+        session.add(row)
+        session.flush()
+        detail_queue.schedule(session, row, GOS, 1)
+    session.commit()
+    late = session.get(DetailTask, row.id)
+    first = detail_queue._batch(session, GOS, datetime.now(timezone.utc))
+    detail_queue.drain(session, redis)
+    assert late.completed_at is None
+    detail_queue.drain(session, redis)
+    assert late.completed_at and row.matches
+    assert detail_queue._batch(session, GOS, datetime.now(timezone.utc)) == first
+    assert not task.attempts and not task.completed_at
+    fetch.assert_not_called()
+    redis.blocked = False
+    detail_queue.drain(session, redis)
+    fetch.assert_called_once_with(session.get(Tender, first[0]).url)
+
+
+def test_unrelated_native_write_does_not_invalidate_provider_check(pair, monkeypatch):
+    from worker import detail_queue
+    session, redis, card, mirror = pair
+    task, fetch = _queued_pair(pair, monkeypatch)
+    now = datetime.now(timezone.utc)
+    mirror.raw_data = {**mirror.raw_data, "gias_detail_checked_at": (now - timedelta(minutes=5)).isoformat()}
+    card.created_at = now - timedelta(minutes=3)
+    card.updated_at = now - timedelta(minutes=1)
+    card.raw_data = {**card.raw_data, "listing_changed_at": None, "search_regions": ["2"]}
+    session.commit()
+    detail_queue.drain(session, redis)
+    fetch.assert_not_called()
+    assert task.completed_at and card.raw_data["search_regions"] == ["2"]

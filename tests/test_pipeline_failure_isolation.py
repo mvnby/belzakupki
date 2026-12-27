@@ -12,6 +12,7 @@ from worker import tasks
 
 
 SOURCES = ("goszakupki_by", "icetrade_by", "butb_by", "gias_by")
+INGEST_ORDER = ("gias_by", *SOURCES[:-1])
 PREVIOUS_RUN = datetime(2020, 1, 1, tzinfo=timezone.utc)
 
 
@@ -71,7 +72,7 @@ def test_failed_source_preserves_successful_work_and_runs_remaining_stages(pipel
     with pytest.raises(tasks.PipelineIncompleteError, match="ingest:icetrade_by"):
         run_pipeline(kind)
 
-    expected = [f"ingest:{source}" for source in SOURCES]
+    expected = [f"ingest:{source}" for source in INGEST_ORDER]
     if kind == "global":
         expected.append("routing")
     expected += [f"ai:{source}" for source in SOURCES] + ["notify"]
@@ -119,7 +120,7 @@ def test_market_profile_isolates_failures_and_runs_no_paid_stages(pipeline, monk
             tasks.run_profile_task_job(1)
     else:
         tasks.run_profile_task_job(1)
-    assert calls == [f"ingest:{source}" for source in SOURCES]
+    assert calls == [f"ingest:{source}" for source in INGEST_ORDER]
     with sessions() as session:
         names = set(session.scalars(select(Tenant.name)))
         assert names == set(calls) - ({"ingest:icetrade_by"} if failure else set())
@@ -151,10 +152,10 @@ def test_two_access_pauses_keep_market_cadence_without_a_false_success(pipeline,
     for name in ("ingest_goszakupki_tenders", "ingest_icetrade_tenders"):
         monkeypatch.setattr(tasks, name, MagicMock(side_effect=SourceBlocked()))
     tasks.run_profile_task_job(1)
-    assert calls == ["ingest:butb_by", "ingest:gias_by"]
+    assert calls == ["ingest:gias_by", "ingest:butb_by"]
     redis.set.assert_called_once_with("belzakupki:profile:1:deferred", "1", ex=3600)
     assert [call.kwargs["mapping"]["state"] for call in redis.hset.call_args_list] == [
-        "blocked", "blocked", "ok", "ok",
+        "ok", "blocked", "blocked", "ok",
     ]
     with sessions() as session:
         assert session.get(SearchProfile, 1).last_run_at == PREVIOUS_RUN.replace(tzinfo=None)
@@ -176,13 +177,13 @@ def test_job_retry_keeps_only_committed_sources(pipeline, monkeypatch):
     job.meta = {}
     calls.clear()
     tasks.run_ingest_task_job()
-    assert calls[:4] == [f"ingest:{code}" for code in SOURCES]
+    assert calls[:4] == [f"ingest:{code}" for code in INGEST_ORDER]
 
 
 def test_scan_save_waits_for_commit(pipeline, monkeypatch):
     sessions, _, _, _ = pipeline
     scan = MagicMock()
-    monkeypatch.setattr(tasks, "GoszakupkiScan", lambda *args, **kwargs: scan)
+    monkeypatch.setattr(tasks, "GiasScan", lambda *args, **kwargs: scan)
     with sessions() as db:
         commit = db.commit
         def fail_first():

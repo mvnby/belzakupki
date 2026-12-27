@@ -250,3 +250,82 @@ def test_goszakupki_lost_probe_stops_before_listing(redis):
     handle.assert_called_once()
     assert gos.guard.requires_probe(redis)
     assert gos.guard.pause_remaining(redis) == 3600
+
+
+@pytest.mark.parametrize("source", ["icetrade_by", "goszakupki_by"])
+def test_redirect_pauses_without_following_and_only_global_probe_can_reopen(redis, monkeypatch, source):
+    from worker.sources import goszakupki_by as gos
+
+    monkeypatch.setattr(ice, "_apply_throttling", lambda: None)
+    handle = Mock()
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", lambda self, request: handle(request))
+    site = guard_for(source)
+    adapter = gos if source == "goszakupki_by" else ice
+    listing = ('''<table><tbody><tr data-key="1"><td>1</td>
+                  <td>Client<a href="/request/view/1">Lot</a></td></tr></tbody></table>'''
+               if adapter is gos else LISTING)
+    card = gos.BASE_URL + "/request/view/1" if adapter is gos else CARD
+    page = httpx.Response(200, text=listing)
+    # First ordinary request redirects. A later guest probe also redirects.
+    # The pending lease survives both failures. A valid guest listing is required.
+    handle.side_effect = [
+        httpx.Response(303, headers={"Location": "/unexpected?secret=abc"}),
+        httpx.Response(303, headers={"Location": "/verification/secret"}),
+        *([httpx.Response(200, text="home")] if adapter is gos else []),
+        page,
+    ]
+    with pytest.raises(SourceBlocked, match="redirect_303"):
+        adapter.fetch_tenders(limit=1)
+    assert site.requires_probe(redis) and site.pause_remaining(redis) == 3600
+    before = dict(redis.values)
+    with pytest.raises(SourceBlocked):
+        adapter.fetch_tender_details(card)
+    with pytest.raises(SourceBlocked):
+        adapter.fetch_tenders(limit=1)
+    assert handle.call_count == 1 and redis.values == before
+
+    redis.expire_timers()
+    with pytest.raises(SourceBlocked, match="verification"):
+        adapter.fetch_tenders(limit=1)
+    assert handle.call_count == 2 and site.requires_probe(redis)
+    assert site.pause_remaining(redis) == 3600
+    assert isinstance(redis.get(site._cooldown), bytes)  # probe token was not replaced
+    with pytest.raises(SourceBlocked):
+        adapter.fetch_tenders(limit=1)
+    redis.expire_timers()
+    assert len(adapter.fetch_tenders(limit=1)) == 1
+    assert not site.requires_probe(redis)
+
+
+def test_unrecognised_gos_listing_stops_other_routes_and_keeps_cursor(redis, monkeypatch):
+    from worker.sources import goszakupki_by as gos
+
+    handle = Mock(side_effect=[httpx.Response(200), httpx.Response(200, text="<html>Unknown page</html>")])
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", lambda self, request: handle(request))
+    scan = gos.GoszakupkiScan(redis, None)
+    with pytest.raises(SourceBlocked, match="Unrecognised Goszakupki listing"):
+        gos.fetch_tenders(scan=scan)
+    scan.save()
+    assert redis.get(scan.key) is None
+    assert gos.guard.requires_probe(redis) and gos.guard.pause_remaining(redis) == 3600
+    assert not guard.requires_probe(redis)
+    for operation in (gos.fetch_tender_details, gos.fetch_tender_result, gos.fetch_tender_attachments):
+        with pytest.raises(SourceBlocked):
+            operation(gos.BASE_URL + "/request/view/1")
+    with pytest.raises(SourceBlocked):
+        gos.fetch_tenders_for_searches([gos.GoszakupkiSearch(text="HVAC")])
+    assert handle.call_count == 2
+
+
+def test_normal_empty_page_and_unrelated_technical_failure_do_not_mark_denial(redis, monkeypatch):
+    from worker.sources import goszakupki_by as gos
+
+    empty = '<table><tbody><tr><td class="empty">Empty</td></tr></tbody></table>'
+    handle = Mock(side_effect=[httpx.Response(200), httpx.Response(200, text=empty),
+                               httpx.Response(200), httpx.Response(503)])
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", lambda self, request: handle(request))
+    scan = gos.GoszakupkiScan(redis, None)
+    assert gos.fetch_tenders(scan=scan) == []
+    with pytest.raises(httpx.HTTPStatusError):
+        gos.fetch_tenders(scan=scan)
+    assert not gos.guard.requires_probe(redis)

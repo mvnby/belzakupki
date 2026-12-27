@@ -7,7 +7,7 @@ import jwt
 from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
-from sqlalchemy import and_, func, or_, select
+from sqlalchemy import and_, or_, select
 from sqlalchemy.orm import Session, joinedload
 
 from apps.api.auth import signing_secret
@@ -16,18 +16,14 @@ from apps.api.opportunities import (
     _tender_detail_response, _tender_document_response, cursor_claims, integration_tenant, utc,
 )
 from belzakupki_db.integration_scope import market_profile_ids
+from belzakupki_db.market_scope import PUBLIC_SOURCES, active_market_condition
 from belzakupki_db.models import SearchProfile, Tender, TenderMatch, TenderSource
 from belzakupki_db.session import get_session
 from worker.sources.canonical import tender_canonical_url
 from worker.source_health import market_health
 
 router = APIRouter(prefix="/api/v1/tender-market", tags=["Tender Market"])
-_PUBLIC_SOURCES = {"goszakupki_by", "gias_by", "icetrade_by", "butb_by"}
-_OPEN_STATES = {
-    "posted", "active", "open", "подача предложений", "подача документов/сведений",
-    "подача предложений / документов",
-}
-_NO_DEADLINE_WINDOW = timedelta(days=30)
+
 
 
 class MarketPublication(BaseModel):
@@ -100,12 +96,7 @@ def publications(
     if history_days not in (1, 30):
         raise HTTPException(422, "Unsupported history window")
     now = datetime.now(timezone.utc)
-    open_state = func.lower(func.trim(Tender.status)).in_(_OPEN_STATES)
-    fresh = or_(
-        Tender.deadline_at > now,
-        and_(Tender.deadline_at.is_(None), func.coalesce(Tender.published_at, Tender.created_at) >= now - _NO_DEADLINE_WINDOW),
-    )
-    active = and_(TenderSource.is_active.is_(True), open_state, fresh).label("market_active")
+    active = active_market_condition(now)
     cutoff = now - timedelta(days=history_days)
     # A match can appear long after the publisher's last edit. Include it
     # in the regular sweep for one day if the deadline belongs to the archive.
@@ -118,7 +109,7 @@ def publications(
         select(TenderMatch, active).join(TenderMatch.profile).join(TenderMatch.tender).join(Tender.source)
         .where(SearchProfile.tenant_id == tenant_id, SearchProfile.is_active.is_(True),
                TenderMatch.profile_id.in_(profile_ids),
-               TenderSource.code.in_(_PUBLIC_SOURCES), TenderMatch.id > after_id,
+               TenderSource.code.in_(PUBLIC_SOURCES), TenderMatch.id > after_id,
                or_(active, recent))
         .options(joinedload(TenderMatch.profile), joinedload(TenderMatch.tender).joinedload(Tender.source))
         .order_by(TenderMatch.id).limit(limit + 1)
@@ -152,7 +143,7 @@ def publications(
 
 
 def _market_tender(source_code: str, external_id: str, tenant_id: int, session: Session) -> Tender:
-    if source_code not in _PUBLIC_SOURCES:
+    if source_code not in PUBLIC_SOURCES:
         raise HTTPException(404, "Tender is unavailable in the market scope")
     tender = _scoped_tender(source_code, external_id, tenant_id, session, profile_ids=_profile_ids(session, tenant_id))
     if not _safe_source_url(tender.url, tender.source.base_url):

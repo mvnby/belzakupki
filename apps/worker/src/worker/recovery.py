@@ -13,6 +13,7 @@ from sqlalchemy.orm import Session
 
 from belzakupki_db.models import SearchProfile, Tender, TenderMatch, TenderSource
 from worker import document_cache
+from worker.gias_evidence import find_mirrors, from_mirror, with_files
 from worker.load_control import has_capacity
 from worker.document_transport import download_document
 from worker.ingest import make_json_serializable
@@ -74,17 +75,6 @@ def _merge_origin(raw, origin):
     return fill_details(raw, fields)
 
 
-def _with_files(raw, key, *sources):
-    collected = verified_files(key, *sources)
-    if not collected:
-        return raw
-    attachments = raw.get("attachments") or []
-    kept = list(attachments) if isinstance(attachments, list) else []
-    urls = {row.get("url") for row in kept if isinstance(row, dict)}
-    kept.extend(row for row in collected if row["url"] not in urls)
-    return {**raw, "attachments": kept}
-
-
 def _save(session, ident, before, after):
     if before == after:
         return 0
@@ -101,6 +91,7 @@ def _refresh_gias(raw, external_id):
     if detail["external_id"] != external_id or not detail["gias_detail_complete"]:
         raise ValueError("Unexpected GIAS identity")
     fresh = preserve_canonical_reference(GIAS, detail, raw)
+    fresh["gias_detail_checked_at"] = datetime.now(timezone.utc).isoformat()
     return retain_details(GIAS, fresh, raw)
 
 
@@ -111,6 +102,7 @@ class Recovery:
         self.redis = redis
         self.available = available
         self.stats = Counter()
+        self.mirrors = {}
         self.started = monotonic()
         self.attempted = False
         self.remaining = {"gias": 6, "pages": 8, "files": 12}
@@ -172,8 +164,16 @@ class Recovery:
             return
         code, external_id, url = tender.source.code, tender.external_id, tender.url
         before = tender.raw_data or {}
-        session.rollback()  # No transaction or row lock during HTTP.
         raw = before
+        reused = False
+        if code == GOS and ident in self.mirrors:
+            mirror = session.get(Tender, self.mirrors[ident])
+            if mirror:
+                evidence, reused = from_mirror(tender, mirror)
+                raw = evidence or before
+                if reused:
+                    self.stats["from_gias"] += 1
+        session.rollback()  # No transaction or row lock during HTTP.
         if code == GIAS and not gias_by.detail_paused() and (raw.get("gias_detail_complete") is False
                               or (not raw.get("lots") and not raw.get("gias_detail_complete"))):
             if self._take("gias", active):
@@ -191,35 +191,41 @@ class Recovery:
 
         if code == GIAS:
             native_id, native = _original_snapshot(session, key)
+            evidence = None
+            if native_id and self.mirrors.get(native_id) == ident and before == raw:
+                evidence, _ = from_mirror(session.get(Tender, native_id), tender)
+            if evidence is None:
+                # A stale or ambiguous pair cannot exchange stored fields in
+                # either direction. A direct page remains available to GIAS.
+                native_id, native = None, {}
+            origin = evidence or native
             session.rollback()
             links = raw["raw_data"].get("links")
         else:
-            native_id, native, links = ident, raw, []
-        origin = native
+            native, origin, links = raw, raw, []
         page_files = []
-        if not native.get("original_inventory_complete") and not raw.get("original_inventory_complete"):
+        # Reuse the GIAS document index first. On the next pass verify the
+        # native inventory separately, even if its structured lots are complete.
+        new_files = reused and raw.get("attachments") != before.get("attachments")
+        if not new_files and not origin.get("original_inventory_complete") and not raw.get("original_inventory_complete"):
             details = self._fetch_page(key, active)
             if details:
-                origin = fill_details(native, details)
+                origin = fill_details(fill_details(native, details), origin)
                 page_files = verified_files(key, details.get("attachments"))
-                origin = _with_files(origin, key, page_files)
+                origin = with_files(origin, key, page_files)
                 if page_files and len(page_files) == len(details["attachments"]):
                     origin["original_inventory_complete"] = True
 
         files = verified_files(key, raw.get("attachments"), links, origin.get("attachments"))
         previous_urls = {f["url"] for f in verified_files(key, origin.get("attachments"))}
-        origin = _with_files(origin, key, files)
+        origin = with_files(origin, key, files)
         if any(f["url"] not in previous_urls for f in files) or (page_files and len(files) != len(page_files)):
             origin["original_inventory_complete"] = False
         if code == GIAS:
-            raw = _with_files(_merge_origin(raw, origin), key, files)
+            raw = with_files(_merge_origin(raw, origin), key, files)
             if "original_inventory_complete" in origin:
                 raw["original_inventory_complete"] = origin["original_inventory_complete"]
             if native_id:
-                # A GIAS listing may provide structured lots when the direct crawl only saved a title.
-                origin = fill_details(origin, {k: raw.get(k) for k in (
-                    "lots", "lot_inventory_complete", "delivery_terms", "estimated_value",
-                )})
                 self.stats["updated"] += _save(session, native_id, native, origin)
         else:
             raw = origin
@@ -232,8 +238,10 @@ def recover(session: Session, redis):
     now = datetime.now(timezone.utc)
     gos_enabled = session.scalar(select(TenderSource.is_active).where(TenderSource.code == GOS)) is True
     candidates = _candidates(session, redis, now)
-    session.rollback()
     run = Recovery(redis, available=gos_enabled and not guard_for(GOS).requires_probe(redis))
+    run.mirrors = find_mirrors(session, [ident for ident, active in candidates if active],
+                               include_originals=True) if gos_enabled else {}
+    session.rollback()
     visited = []
     for ident, active in candidates:
         run.attempted = False
