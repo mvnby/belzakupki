@@ -4,11 +4,13 @@ from hashlib import sha256
 import re
 
 from loguru import logger
+from redis.exceptions import RedisError
 from sqlalchemy import case, select
 
 from belzakupki_db.integration_scope import isolated_market_profile_ids
 from belzakupki_db.models import DetailTask, SearchProfile, Tender, TenderMatch, TenderSource
 from worker.collection_metrics import count
+from worker.gias_evidence import find_mirrors, from_mirror
 from worker.load_control import has_capacity
 from worker.source_guard import SourceBlocked, guard_for
 
@@ -85,12 +87,45 @@ def _batch(session, source, now):
     return first + ([oldest] if oldest is not None else [])
 
 
-def _verify(session, ident, source):
+def _offline_batch(session, redis, now, first):
+    # Rotate through due rows without postponing a single native request.
+    cursor = "belzakupki:details:gias-cursor"
+    try:
+        after = int(redis.get(cursor) or 0)
+    except (RedisError, OSError, TypeError, ValueError):
+        after = 0
+    due = (select(DetailTask.tender_id).join(Tender).join(TenderSource)
+           .where(TenderSource.code == "goszakupki_by", TenderSource.is_active.is_(True),
+                  DetailTask.completed_at.is_(None), DetailTask.ready_at <= now,
+                  DetailTask.tender_id.not_in(first), Tender.deadline_at > now)
+           .order_by(DetailTask.tender_id).limit(24))
+    rows = list(session.scalars(due.where(DetailTask.tender_id > after)))
+    if after and not rows:
+        rows = list(session.scalars(due))
+    if rows:
+        try:
+            redis.set(cursor, str(rows[-1]), ex=86400)
+        except (RedisError, OSError):
+            logger.warning("Unable to persist offline detail cursor")
+    return rows
+
+
+def _verify(session, ident, source, *, mirror_id=None, allow_http=True):
     from worker.ingest import score_tender, enrich_tender_if_needed
     task = session.get(DetailTask, ident)
     tender = session.get(Tender, ident)
     if not task or not tender or task.completed_at:
         return
+    mirror = session.get(Tender, mirror_id) if mirror_id else None
+    evidence, complete = from_mirror(tender, mirror) if mirror else (None, False)
+    if not complete:
+        if evidence and evidence != tender.raw_data:
+            # Keep verified individual files even if the native request fails.
+            tender.raw_data = evidence
+            session.commit()
+        if not allow_http:
+            session.rollback()
+            return
     if tender.content_hash != task.revision:
         task.revision = tender.content_hash or ""
     # Only public market profiles use lot evidence. Never create paid CRM
@@ -100,7 +135,10 @@ def _verify(session, ident, source):
     score_tender(session, tender, profiles=profiles)
     session.flush()
     previous = set(session.scalars(select(TenderMatch.profile_id).where(TenderMatch.tender_id == ident)))
-    enrich_tender_if_needed(session, tender, True, 0, source, strict=True)
+    if complete:
+        tender.raw_data = evidence
+    else:
+        enrich_tender_if_needed(session, tender, True, 0, source, strict=True)
     score_tender(session, tender, profiles=profiles)
     session.flush()
     added = set(session.scalars(select(TenderMatch.profile_id).where(TenderMatch.tender_id == ident))) - previous
@@ -115,6 +153,8 @@ def _verify(session, ident, source):
         task.completed_at = datetime.now(timezone.utc)
     sampled = task.priority == 3
     session.commit()
+    if complete:
+        count(source, "detail_from_gias")
     if sampled:
         count(source, "sample_checked")
         if added:
@@ -126,17 +166,24 @@ def _verify(session, ident, source):
 
 def drain(session, redis):
     for source in SOURCES:
-        ids = _batch(session, source, datetime.now(timezone.utc))
+        now = datetime.now(timezone.utc)
+        ids = _batch(session, source, now)
+        paused = bool(ids) and (guard_for(source).requires_probe(redis) or not has_capacity(source))
+        if paused and source == "goszakupki_by":
+            ids += _offline_batch(session, redis, now, ids)
+        mirrors = find_mirrors(session, ids) if source == "goszakupki_by" else {}
         session.rollback()
-        for ident in ids:
-            if guard_for(source).requires_probe(redis) or not has_capacity(source):
-                break
+        for index, ident in enumerate(ids):
+            if index and not paused:
+                paused = guard_for(source).requires_probe(redis) or not has_capacity(source)
+            if paused and ident not in mirrors:
+                continue
             try:
-                _verify(session, ident, source)
+                _verify(session, ident, source, mirror_id=mirrors.get(ident), allow_http=not paused)
             except SourceBlocked:
                 session.rollback()
                 count(source, "detail_retry")
-                break
+                paused = True
             except Exception as exc:
                 session.rollback()
                 task = session.get(DetailTask, ident)

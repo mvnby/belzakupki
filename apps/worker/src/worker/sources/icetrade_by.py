@@ -129,7 +129,7 @@ def _execute_request(
     headers.update(build_headers())
     kwargs["headers"] = headers
     
-    logger.debug(f"IceTrade request: {method} {url} with User-Agent: {headers.get('User-Agent')}")
+    logger.debug("IceTrade request: {} ({})", method, "probe" if probe else "regular")
     try:
         response = client.request(method, url, **kwargs)
         _GUARD.check_response(response)

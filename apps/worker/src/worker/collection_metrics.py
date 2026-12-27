@@ -118,6 +118,11 @@ def denied(source, response):
     logger.warning("Source {} access suspended on {} ({})", source, kind, reason)
 
 
+def technical_pause(source, reason):
+    _write(source, {"technical_pauses": 1}, transition="technical:" + reason)
+    logger.warning("Source {} collection suspended ({})", source, reason)
+
+
 def recovered(source):
     _write(source, {"recoveries": 1}, transition="recovered")
 
@@ -249,7 +254,7 @@ def report(conn, redis, *, until, hours=48, hourly=False):
         hours=hours, queue_now=_queue(conn, _now()),
         interpretation="UTC. New cards by first save and current market matches. Observed hours have at least "
                        "one event. Missing telemetry is unknown. HTTP metrics cover Goszakupki and IceTrade. "
-                       "Repeat estimates exclude warmups. Pause durations start at recorded denials.",
+                       "Repeat estimates exclude warmups. Pause durations include recorded denials and technical pauses.",
         baseline=period(start, pivot), current=period(pivot, end),
         breakdown=[period(t, min(t + step, end)) for t in (pivot + i * HOUR for i in range(0, hours, step // HOUR))],
     )

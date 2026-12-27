@@ -10,8 +10,7 @@ gracefully falls back to the plain substring matching from scoring.py.
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass
-from decimal import Decimal
+from functools import lru_cache
 from typing import Any
 
 from loguru import logger
@@ -55,6 +54,11 @@ def _get_morph() -> Any | None:
 _SPACE_RE = re.compile(r"\s+")
 
 
+# Separate prose punctuation, preserving decimal numbers and product codes.
+_PUNCT = re.compile(r'(?<!\d)[.,]|[.,](?!\d)|[;:!?…«»„“”"()\[\]{}]+|(?<=[а-яё])/(?=[а-яё])')
+
+
+@lru_cache(maxsize=16384)
 def _lemmatise_word(word: str, morph: Any) -> str:
     """Return the normal form (lemma) of a single Russian word."""
     parses = morph.parse(word)
@@ -68,7 +72,7 @@ def normalise_for_matching(text: str) -> str:
     if not text:
         return ""
 
-    lowered = _SPACE_RE.sub(" ", text.casefold()).strip()
+    lowered = _SPACE_RE.sub(" ", _PUNCT.sub(" ", text.casefold())).strip()
     morph = _get_morph()
     if morph is None:
         return lowered

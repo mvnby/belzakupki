@@ -181,3 +181,43 @@ def test_rejected_redirect_never_consumes_request_budget_or_metrics(redis, monke
             client.get("https://goszakupki.by/")
     assert admitted == [GOS]
     assert redis.hashes[metrics._key(GOS, END - HOUR)]["requests"] == 1
+
+
+@pytest.mark.parametrize(("status", "target", "category"), [
+    (303, "/site/login?secret=abc", "login"),
+    (302, "/captcha/private?user=abc", "verification"),
+    (303, "/unexpected/private?secret=abc", "other"),
+    (303, "https://user:password@foo.invalid/private", "external"),
+    (303, "https://foo.invalid:bad/path", "invalid"),
+])
+def test_redirect_metrics_include_only_fixed_categories(redis, monkeypatch, status, target, category):
+    monkeypatch.setattr(redis, "transaction", lambda *a, **k: True, raising=False)
+    requests = []
+    def reply(request):
+        requests.append(request)
+        return httpx.Response(status, headers={"Location": target})
+
+    with httpx.Client(transport=httpx.MockTransport(reply), follow_redirects=True,
+                      **source_client_options(GOS)) as client:
+        with pytest.raises(SourceBlocked) as exc:
+            client.get("https://goszakupki.by/request/view/555?query=private")
+    assert len(requests) == 1
+    counters = redis.hashes[metrics._key(GOS, END - HOUR)]
+    assert counters[f"http_{status}"] == counters[f"redirect_{status}_detail_{category}"] == 1
+    assert counters["technical_pauses"] == 1 and "denials" not in counters
+    for secret in ("password", "private", "secret", "foo.invalid", "555"):
+        assert secret not in repr(vars(redis)) and secret not in str(exc.value)
+
+
+def test_ordinary_document_see_other_is_not_a_site_pause(redis):
+    def reply(request):
+        if request.url.path == "/download":
+            return httpx.Response(303, headers={"Location": "/files/attachment?token=private"})
+        return httpx.Response(200, content=b"document")
+    with httpx.Client(transport=httpx.MockTransport(reply), follow_redirects=True,
+                      **source_client_options(ICE, "document")) as client:
+        assert client.get("https://icetrade.by/download").content == b"document"
+    counters = redis.hashes[metrics._key(ICE, END - HOUR)]
+    assert counters["redirect_303_document_other"] == 1
+    assert "technical_pauses" not in counters
+    assert "private" not in repr(vars(redis))

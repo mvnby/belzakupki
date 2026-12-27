@@ -140,7 +140,6 @@ def upsert_tender(
 
     # Filter out expired tenders: if deadline is in the past, skip
     if deadline_dt:
-        from datetime import datetime, timezone
         now = datetime.now(timezone.utc)
         dl_aware = deadline_dt
         if dl_aware.tzinfo is None:
@@ -156,8 +155,14 @@ def upsert_tender(
         )
     ).scalar_one_or_none()
 
+    checked_gias = source.code == "gias_by" and item.get("gias_detail_complete") is True
+    if checked_gias:
+        item = {**item, "gias_detail_checked_at": datetime.now(timezone.utc).isoformat()}
     if tender is None:
         stored_item = preserve_canonical_reference(source.code, item)
+        if source.code == SOURCE_CODE:
+            # Distinguish an unchanged initial listing from pre-tracking rows.
+            stored_item = {**stored_item, "listing_changed_at": None}
         tender = Tender(
             source_id=source.id,
             external_id=external_id,
@@ -176,12 +181,15 @@ def upsert_tender(
         return tender, True
 
     if tender.content_hash == item_hash:
+        if checked_gias:
+            tender.raw_data = {**(tender.raw_data or {}), "gias_detail_checked_at": item["gias_detail_checked_at"]}
         if source.code in detail_queue.SOURCES and len(item.get("search_regions") or []) == 1:
             tender.raw_data = {**(tender.raw_data or {}), "search_regions": item["search_regions"]}
         return tender, False
 
     if source.code in detail_queue.SOURCES:
         tender.is_matched_checked = False
+        item = {**item, "listing_changed_at": datetime.now(timezone.utc).isoformat()}
 
     tender.title = item["title"]
     tender.customer_name = item.get("customer_name") or (tender.customer_name if source.code == "gias_by" else None)
@@ -243,20 +251,8 @@ def extract_tender_region(tender: Tender) -> str | None:
     return None
 
 
-def score_tender(session: Session, tender: Tender, *, profiles: list[SearchProfile] | None = None) -> int:
-    """Проводит морфологический скоринг текста тендера по всем активным профилям поиска.
-
-    При совпадении ключевых слов создает или обновляет TenderMatch.
-    Возвращает количество созданных/обновленных совпадений.
-    При явном рыночном профиле учитывает названия связанных лотов.
-    """
-    market_scan = profiles is not None
-    if profiles is None:
-        profiles = list(session.execute(
-            select(SearchProfile).where(SearchProfile.is_active.is_(True))
-        ).scalars())
-
-    matches_count = 0
+def matching_profiles(tender: Tender, profiles: list[SearchProfile], *, market_scan: bool):
+    """Use the same eligibility and thresholds for live ingestion and offline review."""
     text = " ".join(
         value
         for value in (
@@ -295,6 +291,24 @@ def score_tender(session: Session, tender: Tender, *, profiles: list[SearchProfi
         if result.score <= 0 or result.score < min_score:
             continue
 
+        yield profile, result
+
+
+def score_tender(session: Session, tender: Tender, *, profiles: list[SearchProfile] | None = None) -> int:
+    """Проводит морфологический скоринг текста тендера по всем активным профилям поиска.
+
+    При совпадении ключевых слов создает или обновляет TenderMatch.
+    Возвращает количество созданных/обновленных совпадений.
+    При явном рыночном профиле учитывает названия связанных лотов.
+    """
+    market_scan = profiles is not None
+    if profiles is None:
+        profiles = list(session.execute(
+            select(SearchProfile).where(SearchProfile.is_active.is_(True))
+        ).scalars())
+
+    matches_count = 0
+    for profile, result in matching_profiles(tender, profiles, market_scan=market_scan):
         match = session.execute(
             select(TenderMatch).where(
                 TenderMatch.tender_id == tender.id,
@@ -386,7 +400,9 @@ def _route_source_notice(
         return matches_count
     saved = tender.raw_data or {}
     if source_code == SOURCE_CODE:
-        complete = saved.get("lot_inventory_complete") is True and isinstance(saved.get("attachments"), list)
+        complete = (saved.get("lot_inventory_complete") is True
+                    and saved.get("original_inventory_complete") is not False
+                    and isinstance(saved.get("attachments"), list))
     else:
         complete = isinstance(saved.get("attachments"), list)
     if not complete:
@@ -881,7 +897,9 @@ def run_ai_analysis_for_new_matches(
                     receipt = session.get(DetailTask, tender.id)
                     if detail_queue.fresh(receipt, tender, datetime.now(timezone.utc)):
                         stored = (tender.raw_data or {}).get("attachments")
-                        if isinstance(stored, list):
+                        incomplete = (source_code == SOURCE_CODE and
+                                      (tender.raw_data or {}).get("original_inventory_complete") is False)
+                        if isinstance(stored, list) and not incomplete:
                             attachments = stored
                 if attachments is None:
                     attachments = fetch_tender_attachments(tender.url)

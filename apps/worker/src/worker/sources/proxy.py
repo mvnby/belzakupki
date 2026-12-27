@@ -50,8 +50,9 @@ def source_client_options(source_code: str, operation: str | None = None) -> dic
     if source_code in _ROUTES:
         from worker.collection_metrics import request_hooks
         from worker.load_control import record_request
+        from worker.source_guard import guard_for
         begin, headers = request_hooks(source_code, operation)
         hooks = options.setdefault("event_hooks", {})
         hooks.setdefault("request", []).extend([lambda _: record_request(source_code), begin])
-        hooks.setdefault("response", []).append(headers)
+        hooks.setdefault("response", []).extend([headers, guard_for(source_code).check_redirect])
     return options

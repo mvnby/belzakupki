@@ -341,3 +341,49 @@ A search blocked by the local guard is not a new denial. Inspect
 `sample_checked` and `sample_matched`. Sample checks include partial retries.
 Any sample match warrants reviewing the filter. Counts cannot establish
 complete coverage during outages or quantify notices never listed.
+
+### Collection coverage and offline review
+
+GIAS runs first. For Goszakupki, a unique current GIAS publication with
+the same verified procedure URL and deadline minute can provide complete
+lots. Individual file links do not establish completeness. During a pause
+the worker rotates through up to 24 extra queued IDs locally. Inspect
+`detail_from_gias` for completed checks.
+
+An unrecognised Goszakupki listing or a non-document 303 suspends collection
+for the normal one-hour interval. Review `unrecognised_listing`,
+`technical_pauses` and `redirect_<status>_<operation>_<target>` separately
+from HTTP denials. Targets are coarse categories. No Location is stored.
+A legitimate redirect can also cause a pause. Keep the single probe enabled.
+
+Global Goszakupki and GIAS scans use spare capacity within six pages per
+run to return to a saved gap. Inspect `repair_pending`, `repair_completed`,
+`repair_failed` and `repair_exhausted`. Recovery is limited to page 120,
+120 repair reads and three failures per interval. A missing historical
+anchor or an exhausted repair leaves coverage uncertain.
+
+To review stored active cards missing a match for the isolated nationwide
+HVAC market, use the worker on BY with the configured tenant and profile.
+
+```sh
+docker exec belzakupki-worker-1 python -m worker.market_recheck --tenant-id 1 --profile-id 8
+```
+
+Check the proposed IDs, deadlines and terms. To insert only those missing
+matches, append `--apply-digest` with the reviewed digest. Changes to the
+candidate set abort the transaction. Run the report again to verify.
+This command uses local data only and leaves existing matches untouched.
+
+### Запрос оператору IceTrade
+
+Перед отправкой проверьте актуальные контакты оператора.
+
+> Добрый день! Мы ведём мониторинг открытых закупок по вентиляции,
+> кондиционированию и холодильному оборудованию в Беларуси. При обращении
+> к поиску IceTrade получаем HTTP 403 и перенаправления 303. Подскажите,
+> пожалуйста, доступен ли официальный API, выгрузка XML/CSV или подписка
+> на новые и изменённые закупки с лотами, сроками и ссылками на документы?
+> Каковы условия подключения и стоимость? Разрешён ли автоматизированный
+> доступ к открытым страницам и какие ограничения по частоте и объёму
+> действуют? Какие данные о времени запроса и идентификаторе ошибки нужны
+> для проверки отказов? Спасибо!

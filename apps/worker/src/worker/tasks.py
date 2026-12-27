@@ -77,10 +77,10 @@ def _ingest_sources(session, *, profiles, market_only: bool = False) -> tuple[li
     job = get_current_job()
     completed = job.meta.get("completed_sources", []) if job else []
     for source_code, ingest in (
+        ("gias_by", ingest_gias_tenders),
         ("goszakupki_by", ingest_goszakupki_tenders),
         ("icetrade_by", ingest_icetrade_tenders),
         ("butb_by", ingest_butb_tenders),
-        ("gias_by", ingest_gias_tenders),
     ):
         if source_code in completed:
             continue

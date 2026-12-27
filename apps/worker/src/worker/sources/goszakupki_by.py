@@ -10,7 +10,7 @@ from urllib.parse import urlencode, urljoin
 import httpx
 from bs4 import BeautifulSoup
 
-from worker.collection_metrics import result_requests
+from worker.collection_metrics import count, result_requests
 from worker.source_guard import SourceBlocked, guard_for
 from worker.sources.proxy import source_client_options
 from worker.sources.canonical import normalize_procurement_url
@@ -227,7 +227,7 @@ def _guest_probe(client: httpx.Client, token: bytes) -> str:
 def _listing(client: httpx.Client, search: GoszakupkiSearch | None, page: int) -> str:
     response = _get(client, build_search_url(search, page=page))
     if response.url.path == "/site/login":
-        raise RuntimeError("goszakupki.by redirected to login after session warm-up")
+        guard.pause_collection("Goszakupki login page")
     return response.text
 
 
@@ -241,7 +241,8 @@ def _scan_page(html: str, search: GoszakupkiSearch | None, page: int):
     if expected and len(rows) != len(expected):
         raise RuntimeError("Incomplete Goszakupki listing")
     if not rows and not soup.select_one("table tbody .empty"):
-        raise RuntimeError("Unrecognised Goszakupki listing")
+        count("goszakupki_by", "unrecognised_listing")
+        guard.pause_collection("Unrecognised Goszakupki listing")
     has_next = bool(soup.select_one(".pagination .next a[href]"))
     if has_next and len(rows) != PAGE_SIZE:
         raise RuntimeError("Short Goszakupki page before the end of the listing")
