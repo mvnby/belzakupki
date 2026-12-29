@@ -38,15 +38,18 @@ def regional_ids(session, now, after=0):
 
 
 def _receipt(key, ident):
-    return "belzakupki:regional:screen:v1:" + sha256((key + ident).encode()).hexdigest()
+    return "belzakupki:regional:screen:v2:" + sha256((key + ident).encode()).hexdigest()
 
 
 def _extract(path):
     # Bound OCR and its subprocesses without replacing the worker's RQ alarm.
     command = [sys.executable, "-c", "import sys; from worker.analyzer.text_extractor import "
                "extract_text_from_file; sys.stdout.buffer.write(extract_text_from_file(sys.argv[1]).encode())", path]
+    # The worker has 0.75 CPU. Tesseract's default OpenMP pool can spend
+    # the whole deadline contending for the quota on a single scanned page.
+    env = {**os.environ, "OMP_THREAD_LIMIT": "1"}
     with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                          start_new_session=True) as child:
+                          start_new_session=True, env=env) as child:
         try:
             output, _ = child.communicate(timeout=12)
         except subprocess.TimeoutExpired:
