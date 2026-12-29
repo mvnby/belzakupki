@@ -19,8 +19,8 @@ STALE = 7200
 UNKNOWN = 300
 DEPTH_WARNING = 30
 REASONS = {
-    "captcha": ("Обнаружена CAPTCHA. Нужна ручная проверка в той же сессии. "
-                "Обычная ссылка на сайт не разблокирует сборщик. Автоматического решения нет."),
+    "captcha": ("Обнаружена CAPTCHA. Нужна ручная проверка. "
+                "Ручной импорт не разблокирует сборщик."),
     "verification": "Площадка проверяет доступ. Наличие CAPTCHA не подтверждено.",
     "403": "HTTP 403. Площадка отказала в доступе.",
     "429": "HTTP 429. Площадка ограничила частоту запросов.",
@@ -157,6 +157,8 @@ def message(event):
             explanation = REASONS.get(event.get("reason"), "Сборщик приостановил запросы.")
             text = (f"🔴 {name} · доступ ограничен\n{explanation}\n"
                     "После часовой паузы сборщик сам проверит доступ.")
+            if event.get("site") in ("goszakupki_by", "icetrade_by"):
+                text += "\nРучной импорт на HONOR через BelZakupki Manager."
         elif kind == "stale":
             text = f"🟠 {name} · нет успешного планового поиска уже 2 часа или дольше"
         else:
@@ -197,7 +199,10 @@ def run():
     config = json.loads((Path(os.environ["CREDENTIALS_DIRECTORY"]) / "devbot.json").read_text())
     path = Path(os.environ["STATE_DIRECTORY"]) / "state.json"
     data = json.loads(RESULT.read_text())
-    state = tick(path, data, time.time(), lambda text: devbot.send(config["token"], config["chat"], text))
+    state = tick(path, data, time.time(), lambda text: devbot.send(
+        config["token"], config["chat"], text,
+        reply_to=config.get("manual_message") if "Ручной импорт на HONOR" in text else None,
+    ))
     print("open=%s missing=%s depth=%s gias_depth=%s pending=%d" % (
         ",".join(state["incidents"]) or "-", bool(state["gaps"]),
         data["page"] if data else "-", data.get("gias_page", "-") if data else "-", len(state.get("pending", [])),

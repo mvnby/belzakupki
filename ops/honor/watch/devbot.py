@@ -32,10 +32,13 @@ def call(token: str, method: str, **fields) -> tuple[object, int]:
     return None, 0
 
 
-def send(token: str, chat: int, text: str) -> tuple[bool, int]:
+def send(token: str, chat: int, text: str, *, reply_to: int | None = None) -> tuple[bool, int]:
     if type(chat) is not int or chat <= 0:
         return False, 0
-    result, delay = call(token, "sendMessage", chat_id=chat, text=text)
+    extra = {}
+    if type(reply_to) is int and reply_to > 0:
+        extra["reply_parameters"] = {"message_id": reply_to, "allow_sending_without_reply": True}
+    result, delay = call(token, "sendMessage", chat_id=chat, text=text, **extra)
     ok = (isinstance(result, dict) and isinstance(result.get("message_id"), int)
           and result["message_id"] > 0 and isinstance(result.get("chat"), dict)
           and result["chat"].get("id") == chat and result["chat"].get("type") == "private")

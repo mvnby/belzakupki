@@ -181,3 +181,10 @@ def test_captcha_is_distinct_from_redirect_and_reported_once_per_incident(tmp_pa
     monitor.tick(path, sample(600), 600, send)
     monitor.tick(path, sample(700, icetrade_by=row(600, pending=1), icetrade_by_reason="captcha"), 700, send)
     assert send.call_count == 5 and "Нужна ручная проверка" in send.call_args.args[0]
+
+
+def test_manual_launcher_only_for_supported_blocked_sources():
+    for site in monitor.NAMES:
+        body = monitor.message(dict(kind="blocked", site=site, last=None, at=100, reason="captcha"))
+        assert ("Ручной импорт на HONOR" in body) == (site in ("goszakupki_by", "icetrade_by"))
+        assert "HONOR" not in monitor.message(dict(kind="ok", site=site, last=None, at=200))
