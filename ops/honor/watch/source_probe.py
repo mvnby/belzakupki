@@ -16,10 +16,13 @@ KEYS = [key for site in SOURCES for key in (
 # No lease tokens, tender details or credentials. All sites refer to one instant.
 READ = """
 local result = {}
+local codes = {captcha=true, verification=true, login=true, redirect=true,
+               listing=true, ["403"]=true, ["429"]=true}
 for i=1,#KEYS-2,3 do
     local status = redis.pcall('HMGET', KEYS[i+2], 'state', 'last_success_at')
+    local code = redis.pcall('GET', KEYS[i])
     table.insert(result, {redis.call('EXISTS',KEYS[i]), redis.call('EXISTS',KEYS[i+1]),
-                          status[1] or false, status[2] or false})
+                          status[1] or false, status[2] or false, codes[code] and code or false})
 end
 local function read_page(key)
     local cursor = redis.call('GET',key)
@@ -52,6 +55,12 @@ def snapshot():
         if not isinstance(rows, list) or len(rows) != len(SOURCES) + 4:
             return None
         data = dict(zip(SOURCES, rows))
+        for site in SOURCES:
+            row = data[site]
+            if isinstance(row, list) and len(row) == 5:
+                code = row.pop()
+                if code in ("captcha", "verification", "login", "redirect", "listing", "403", "429"):
+                    data[site + "_reason"] = code
         for prefix, (page, gap) in (("", rows[-4:-2]), ("gias_", rows[-2:])):
             data[prefix + "page"] = page if type(page) is int and 0 <= page <= 60 else 0
             data[prefix + "last_gap"] = gap if type(gap) is int and gap >= 0 else 0

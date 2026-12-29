@@ -111,16 +111,22 @@ def _execute_request(
     client: httpx.Client,
     method: str,
     url: str,
+    *,
+    probe_search: IcetradeSearch | None = None,
     **kwargs,
 ) -> httpx.Response:
     probe = None
-    if url == build_search_url(None):
+    if url == build_search_url(None) or (
+        probe_search is not None and method == "GET" and probe_search.regions == ("2",)
+        and (probe_search.text or "").strip() and not probe_search.okrb and url == build_search_url(probe_search)
+    ):
         probe = _GUARD.claim_probe()
     else:
         _GUARD.ensure_available()
 
     _apply_throttling()
     if probe is not None:
+        _GUARD.ensure_probe_current(probe)
         kwargs["follow_redirects"] = False
     else:
         # A concurrent worker may have reported a denial during throttling.
@@ -141,8 +147,9 @@ def _execute_request(
         raise
 
     if probe is not None:
-        rows = parse_tenders_html(response.text)
-        if not any(tender_canonical_url("icetrade_by", row["url"], {}) for row in rows):
+        if probe_search is not None:
+            _validate_regional_probe(response, probe_search)
+        elif not any(tender_canonical_url("icetrade_by", row["url"], {}) for row in parse_tenders_html(response.text)):
             raise SourceBlocked("IceTrade probe returned no valid listings")
         _GUARD.complete_probe(probe)
     return response
@@ -311,9 +318,33 @@ class IcetradeScan(OffsetScan):
         super().__init__(redis, key=key, label="IceTrade")
 
 
+def _validate_regional_probe(response: httpx.Response, search: IcetradeSearch) -> None:
+    soup = BeautifulSoup(response.text, "lxml")
+    title = soup.title.get_text(" ", strip=True).casefold() if soup.title else ""
+    if response.status_code != 200 or title.startswith((
+        "captcha", "проверка безопасности", "вход", "авторизация", "sign in", "login",
+    )):
+        raise SourceBlocked("IceTrade probe returned invalid results")
+    try:
+        rows, _ = _parse_scan_page(soup, search, 1)
+    except (RuntimeError, ValueError) as error:
+        raise SourceBlocked("IceTrade probe returned an invalid listing") from error
+    if any(not tender_canonical_url("icetrade_by", row["url"], {}) for row in rows):
+        raise SourceBlocked("IceTrade probe returned invalid links")
+    # A blank or truncated table alone is not proof of recovery.
+    if not rows and not any(cell.get_text(" ", strip=True).casefold().rstrip(".") in {
+        "ничего не найдено", "нет данных", "по вашему запросу ничего не найдено",
+    } for cell in soup.select("table#auctions-list td[colspan]")):
+        raise SourceBlocked("Unconfirmed empty IceTrade search")
+
+
 def _scan_page(client, search: IcetradeSearch, page: int):
     response = _execute_request(client, "GET", build_search_url(search, page))
-    soup = BeautifulSoup(response.text, "lxml")
+    return _parse_scan_page(response.text, search, page)
+
+
+def _parse_scan_page(html, search, page):
+    soup = BeautifulSoup(html, "lxml") if isinstance(html, str) else html
     active = soup.select_one(".pagination .active, [aria-current=page]")
     if active and active.get_text(strip=True).isdigit() and int(active.get_text(strip=True)) != page:
         raise RuntimeError("Unexpected IceTrade page number")
@@ -351,8 +382,19 @@ def fetch_tenders_for_searches(
 
     with _create_client(verify) as client:
         if scan is not None:
+            first = True
+
+            def read_page(search, page):
+                nonlocal first
+                can_probe = first and page == 1 and getattr(scan, "vitebsk_pilot", False) is True
+                first = False
+                if can_probe:
+                    response = _execute_request(client, "GET", build_search_url(search), probe_search=search)
+                    return _parse_scan_page(response.text, search, page)
+                return _scan_page(client, search, page)
+
             return scan.collect(
-                searches, lambda search, page: _scan_page(client, search, page),
+                searches, read_page,
                 limit=3 * PAGE_SIZE if limit is None else limit, balanced=balanced,
             )
 

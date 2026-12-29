@@ -189,7 +189,7 @@ def _global_start(client: httpx.Client) -> str | None:
     return _guest_probe(client, token)
 
 
-def _guest_probe(client: httpx.Client, token: bytes) -> str:
+def _guest_probe(client: httpx.Client, token: bytes, search: GoszakupkiSearch | None = None) -> str:
     # A fresh guest session needs the homepage before the public listing.
     # One lease covers both GETs. Never follow a redirect during recovery.
     client.headers.pop("Cookie", None)
@@ -210,9 +210,17 @@ def _guest_probe(client: httpx.Client, token: bytes) -> str:
     try:
         page(BASE_URL)
         guard.ensure_probe_current(token)
-        response = page(URL)
-        rows, _ = _scan_page(response.text, None, 1)
-        if not rows or not all(
+        response = page(build_search_url(search))
+        rows, _ = _scan_page(response.text, search, 1)
+        # A narrow search can legitimately be empty. Require the site's
+        # explicit no-results marker, never just a missing table or rows.
+        if not rows and search is not None:
+            marker = BeautifulSoup(response.text, "lxml").select_one("table tbody .empty")
+            if not marker or marker.get_text(" ", strip=True).casefold().rstrip(".") not in {
+                "ничего не найдено", "нет данных", "по вашему запросу ничего не найдено",
+            }:
+                raise SourceBlocked("Unconfirmed empty Goszakupki search")
+        elif not rows or not all(
             (normalize_procurement_url(row["url"]) or "").startswith(BASE_URL + "/") for row in rows
         ):
             raise SourceBlocked("Goszakupki probe returned no valid listings")
@@ -309,13 +317,28 @@ def fetch_tenders_for_searches(
         verify=verify,
         **source_client_options("goszakupki_by"),
     ) as client:
-        _get(client, BASE_URL)
-
         if scan is not None:
+            first = True
+
+            def read_page(term, page):
+                nonlocal first
+                if first:
+                    first = False
+                    if (getattr(scan, "vitebsk_pilot", False) is True and page == 1
+                            and term.regions == ("2",) and (term.text or "").strip()
+                            and not term.industry and not term.okrb):
+                        token = guard.claim_probe()
+                        if token is not None:
+                            return _scan_page(_guest_probe(client, token, term), term, page)
+                    _get(client, BASE_URL)
+                return _scan_page(_listing(client, term, page), term, page)
+
             return scan.collect(
-                searches, lambda term, page: _scan_page(_listing(client, term, page), term, page),
+                searches, read_page,
                 limit=GOSZAKUPKI_PROFILE_LIMIT if limit is None else limit, balanced=balanced,
             )
+
+        _get(client, BASE_URL)
 
         def pages():
             for search in searches:

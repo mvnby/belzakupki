@@ -18,6 +18,16 @@ NAMES = dict(goszakupki_by="Госзакупки", icetrade_by="IceTrade",
 STALE = 7200
 UNKNOWN = 300
 DEPTH_WARNING = 30
+REASONS = {
+    "captcha": ("Обнаружена CAPTCHA. Нужна ручная проверка в той же сессии. "
+                "Обычная ссылка на сайт не разблокирует сборщик. Автоматического решения нет."),
+    "verification": "Площадка проверяет доступ. Наличие CAPTCHA не подтверждено.",
+    "403": "HTTP 403. Площадка отказала в доступе.",
+    "429": "HTTP 429. Площадка ограничила частоту запросов.",
+    "login": "Площадка требует входа.",
+    "listing": "Сборщик не смог распознать страницу поиска.",
+    "redirect": "Площадка перенаправила запрос. Причина неизвестна.",
+}
 
 
 def parse(row, now):
@@ -53,9 +63,16 @@ def observe(state, data, now):
         incident = open_sites.get(site)
         if status == "blocked":
             if not incident or incident["kind"] != "blocked":
-                open_sites[site] = dict(kind="blocked", since=now, last=last)
-                enqueue(state, dict(kind="blocked", site=site, at=now, last=last))
-            elif last is not None:
+                incident = open_sites[site] = dict(kind="blocked", since=now, last=last, reported=[])
+            reason = data.get(site + "_reason")
+            if not isinstance(reason, str) or reason not in REASONS:
+                reason = None
+            # Older persisted incidents have already sent the generic alert.
+            reported = incident.setdefault("reported", [None])
+            if not reported or (reason and reason not in reported):
+                reported.append(reason)
+                enqueue(state, dict(kind="blocked", site=site, at=now, last=last, reason=reason))
+            if last is not None:
                 # A fresh denial after a brief success must supersede that success.
                 incident["last"] = max(last, incident["last"] or 0)
         elif incident:
@@ -137,12 +154,13 @@ def message(event):
     else:
         last = event["last"]
         if kind == "blocked":
-            text = (f"🔴 {name} · доступ ограничен\n"
-                    "Сборщик приостановил запросы. После часовой паузы он сам проверит доступ.")
+            explanation = REASONS.get(event.get("reason"), "Сборщик приостановил запросы.")
+            text = (f"🔴 {name} · доступ ограничен\n{explanation}\n"
+                    "После часовой паузы сборщик сам проверит доступ.")
         elif kind == "stale":
-            text = f"🟠 {name} · нет успешного общего поиска уже 2 часа или дольше"
+            text = f"🟠 {name} · нет успешного планового поиска уже 2 часа или дольше"
         else:
-            text = f"🟢 {name} · общий поиск снова работает"
+            text = f"🟢 {name} · плановый поиск снова работает"
         if last is not None:
             text += f"\nПоследний успешный поиск {clock(last)}."
     return text + f"\n{clock(event['at'])} · Минск"

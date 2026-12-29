@@ -8,6 +8,7 @@ from datetime import datetime, timezone
 from loguru import logger
 import httpx
 
+from worker.sources import vitebsk
 from worker.sources.base import select_search_results
 from worker.sources.goszakupki_scan import FEED_SCAN_LIMIT, PAGE_SIZE, OffsetScan
 
@@ -323,16 +324,31 @@ def fetch_tenders(
         return _read_details(client, (item for item in items[:limit] if item.get("purchaseGiasId")))
 
 
+def _eligible_vitebsk(row: dict, titles: list[str], *, confirmed_listing: bool = False) -> bool:
+    # Search results often omit the numeric code. Prefer the leading city
+    # or oblast over street names such as «Минск, ул. Витебская».
+    raw = row["raw_data"]
+    if raw.get("region") is None:
+        org = raw.get("organizator") or {}
+        location = (org.get("location") or "").strip()
+        row["region"] = extract_region_fallback({"organizator": {"name": org.get("name")}})
+        for segment in location.split(","):
+            if re.search(r"\b(?:ул|улица|проспект|пер|переулок|шоссе|пр-т)\b", segment, re.I):
+                break
+            region = "2" if vitebsk.locality(segment) else extract_region_fallback(
+                {"organizator": {"location": segment}})
+            if region:
+                row["region"] = region
+                break
+    return vitebsk.eligible(row, titles, confirmed_listing=confirmed_listing)
+
+
 def fetch_market_tenders(
     profiles: Iterable[Any], limit: int | None = None, *, verify_ssl: bool | None = None,
+    vitebsk_pilot: bool = False,
 ) -> list[dict]:
     """Search HVAC terms at the source and read details only for the selected notices."""
-    titles = sorted({
-        keyword.strip().casefold()
-        for profile in profiles
-        for keyword in profile.keywords or []
-        if keyword.strip()
-    })
+    titles = vitebsk.search_terms(profiles, vitebsk_pilot=vitebsk_pilot)
     limit = 20 if limit is None else limit
     if not titles or limit <= 0:
         return []
@@ -340,11 +356,15 @@ def fetch_market_tenders(
     with httpx.Client(follow_redirects=True, headers=_HEADERS, timeout=30, verify=verify) as client:
         pages = (
             [{"external_id": str(item["purchaseGiasId"]), "item": item}
-             for item in _search_page(client, limit, title=title)[0] if item.get("purchaseGiasId")]
+             for item in _search_page(client, limit, title=title)[0] if item.get("purchaseGiasId")
+             and (not vitebsk_pilot or _eligible_vitebsk(map_gias_tender(item), titles))]
             for title in titles
         )
         selected = select_search_results(pages, limit, balanced=True)
-        return _read_details(client, (row["item"] for row in selected))
+        rows = _read_details(client, (row["item"] for row in selected))
+        if vitebsk_pilot:
+            return [row for row in rows if _eligible_vitebsk(row, titles, confirmed_listing=True)]
+        return rows
 
 
 def fetch_tenders_for_profiles(

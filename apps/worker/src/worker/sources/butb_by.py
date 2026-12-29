@@ -10,6 +10,7 @@ from loguru import logger
 import httpx
 from bs4 import BeautifulSoup, Tag
 
+from worker.sources import vitebsk
 from worker.sources.base import normalize_html_text, parse_deadline_string, select_search_results
 
 BASE_URL = "https://zakupki.butb.by"
@@ -304,14 +305,10 @@ def _subject_field(form: Tag) -> Tag | None:
 
 def fetch_market_tenders(
     profiles: Iterable[Any], limit: int | None = None, *, verify_ssl: bool | None = None,
+    vitebsk_pilot: bool = False,
 ) -> list[dict]:
     """Read the first public registry page for each distinct market term."""
-    terms = sorted({
-        keyword.strip().casefold()
-        for profile in profiles
-        for keyword in profile.keywords or []
-        if keyword.strip()
-    })
+    terms = vitebsk.search_terms(profiles, vitebsk_pilot=vitebsk_pilot)
     limit = 20 if limit is None else limit
     if not terms or limit <= 0:
         return []
@@ -339,7 +336,10 @@ def fetch_market_tenders(
             updates = _search_action(client, values, submit["id"])
             if _REGISTRY_TABLE_ID not in updates:
                 raise ValueError("BUTB registry search did not return a results page")
-            pages.append(parse_tenders_html(updates[_REGISTRY_TABLE_ID]))
+            rows = parse_tenders_html(updates[_REGISTRY_TABLE_ID])
+            if vitebsk_pilot:
+                rows = [row for row in rows if vitebsk.eligible(row, terms)]
+            pages.append(rows)
         return select_search_results(pages, limit, balanced=True)
 
 

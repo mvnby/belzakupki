@@ -31,16 +31,21 @@ def _redis() -> Redis:
     )
 
 
-def _verification_page(prefix: bytes) -> bool:
+def _page_reason(prefix: bytes) -> str | None:
     sample = prefix[:8192].decode("utf-8", "ignore").casefold()
-    # A proxy can identify itself in normal responses too. Its Server header
-    # alone is not evidence that the site denied a request.
-    return bool(
-        re.search(r"<title[^>]*>\s*(verification|access denied|hosterguard|403 forbidden)\b", sample)
-        or re.match(r"\s*forbidden\s+transaction id:", sample)
-        or ("hosterguard" in sample and "<table" not in sample)
-        or "доступ к странице был заблокирован" in sample
-    )
+    if re.search(r"<title[^>]*>\s*(?:captcha|капча|проверка captcha)\b", sample):
+        return "captcha"
+    if re.search(r"<title[^>]*>\s*(?:вход|авторизация|sign in|login)\b", sample):
+        return "login"
+    # A proxy header or a site-wide captcha script alone is not a challenge.
+    if (re.search(r"<title[^>]*>\s*(verification|access denied|hosterguard|403 forbidden|проверка безопасности)\b", sample)
+            or re.match(r"\s*forbidden\s+transaction id:", sample)
+            or ("hosterguard" in sample and "<table" not in sample)
+            or "доступ к странице был заблокирован" in sample):
+        if re.search(r"""(?:class|id)\s*=\s*["'][^"']*\b(?:g-recaptcha|h-captcha|cf-turnstile|captcha)\b""", sample):
+            return "captcha"
+        return "verification"
+    return None
 
 
 _HTML = re.compile(rb"<(?:!doctype\s+html|html|head|body|title|script|form)\b", re.I)
@@ -49,7 +54,7 @@ _HTML = re.compile(rb"<(?:!doctype\s+html|html|head|body|title|script|form)\b", 
 def invalid_document_prefix(prefix: bytes) -> bool:
     """Reject the same login and denial pages for cached and on-demand files."""
     sample = prefix[:8192].replace(b"\x00", b"")
-    return bool(_HTML.search(sample) or _verification_page(sample)
+    return bool(_HTML.search(sample) or _page_reason(sample)
                 or re.match(rb"\s*(?:403\s+)?(?:forbidden|access denied|verification required)\b", sample, re.I))
 
 
@@ -65,6 +70,8 @@ def _redirect_target(response: httpx.Response) -> str:
     path = target.path.casefold().rstrip("/")
     if re.search(r"(?:^|/)(?:login|signin|sign-in|auth)(?:/|$)", path):
         return "login"
+    if re.search(r"(?:^|/)(?:captcha|recaptcha|hcaptcha)(?:[./_-]|$)", path):
+        return "captcha"
     if re.search(r"captcha|challenge|verification|hosterguard|access-denied", path):
         return "verification"
     if (target.host != response.request.url.host or target.scheme != "https"
@@ -94,7 +101,7 @@ class SourceGuard:
             raise SourceBlocked(f"{self.source} access suspended")
 
     def claim_probe(self) -> bytes | None:
-        """Only the unfiltered first search page can test for restored access."""
+        """Claim the sole scheduled search probe for this source."""
         redis = _redis()
         if not self.requires_probe(redis):
             return None
@@ -129,14 +136,21 @@ class SourceGuard:
         _redis().transaction(release, self._cooldown)
         recovered(self.source)
 
-    def pause_collection(self, reason: str) -> NoReturn:
+    def pause_collection(self, reason: str, *, signal: str = "listing") -> NoReturn:
         """A missing listing or redirect is an operational failure, not proof of denial."""
+        if signal not in {"captcha", "verification", "login", "redirect", "listing"}:
+            signal = "listing"
+        if reason == "Goszakupki login page":
+            signal = "login"
+
         def pause(pipe):
-            if pipe.exists(self._pending):
-                # A failed recovery request leaves its existing one-hour lease intact.
-                return False
+            # The marker is checked by existence. Replace its diagnostic code
+            # even on a failed probe, keeping the existing lease and expiry.
+            pending = pipe.exists(self._pending)
             pipe.multi()
-            pipe.set(self._pending, 1)
+            pipe.set(self._pending, signal)
+            if pending:
+                return False
             pipe.set(self._cooldown, "paused", ex=PAUSE_SECONDS)
             return True
 
@@ -150,30 +164,39 @@ class SourceGuard:
             return
         kind = response.extensions.get("collection_kind", "unknown")
         target = _redirect_target(response)
-        count(self.source, f"redirect_{response.status_code}_{kind}_{target}")
+        # Preserve the historical redirect series while distinguishing
+        # explicit CAPTCHA evidence in the incident and its own counter.
+        category = "verification" if target == "captcha" else target
+        count(self.source, f"redirect_{response.status_code}_{kind}_{category}")
+        if target == "captcha":
+            count(self.source, "captcha_detected")
         # Document delivery may legitimately use See Other. The existing
         # destination and exact-file checks still apply to those transfers.
-        if target in {"login", "verification"} or (response.status_code == 303 and kind != "document"):
-            self.pause_collection(f"redirect_{response.status_code}_{kind}_{target}")
+        if target in {"login", "verification", "captcha"} or (response.status_code == 303 and kind != "document"):
+            self.pause_collection(f"redirect_{response.status_code}_{kind}_{category}",
+                                  signal=target if target in {"login", "verification", "captcha"} else "redirect")
 
     def check_response(self, response: httpx.Response, *, prefix: bytes | None = None) -> None:
         """Check HTML and streamed downloads without reading an unbounded body."""
+        if response.status_code not in {200, 403, 429}:
+            return
+        if prefix is None and response.is_stream_consumed:
+            prefix = response.content
+        signal = _page_reason(prefix or b"")
         if response.status_code in {403, 429}:
             reason = f"HTTP {response.status_code}"
-        elif response.status_code == 200:
-            if prefix is None:
-                if not response.is_stream_consumed:
-                    return
-                prefix = response.content
-            if not _verification_page(prefix):
-                return
-            reason = "verification page"
-        else:
+            if signal != "captcha":
+                signal = str(response.status_code)
+        elif not signal:
             return
+        else:
+            reason = f"{signal} page"
+        if signal == "captcha":
+            count(self.source, "captcha_detected")
 
         # Keep the marker after expiry. Only a successful search reopens access.
         with _redis().pipeline(transaction=True) as pipe:
-            pipe.set(self._pending, 1)
+            pipe.set(self._pending, signal)
             pipe.set(self._cooldown, "blocked", ex=PAUSE_SECONDS)
             pipe.execute()
         denied(self.source, response)

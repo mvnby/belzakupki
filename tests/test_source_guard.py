@@ -221,7 +221,7 @@ def test_source_tls_requires_hostname_and_root_even_with_old_env(monkeypatch):
 
 
 def test_unrecognized_http_200_is_not_a_healthy_empty_search(redis, request_handler):
-    request_handler.return_value = httpx.Response(200, text="<title>Login</title>")
+    request_handler.return_value = httpx.Response(200, text="<title>Unknown listing</title>")
     with pytest.raises(RuntimeError, match="Unexpected IceTrade listing"):
         ice.fetch_tenders(limit=1)
     request_handler.return_value = httpx.Response(200, text='<table id="auctions-list"></table>')
@@ -329,3 +329,38 @@ def test_normal_empty_page_and_unrelated_technical_failure_do_not_mark_denial(re
     with pytest.raises(httpx.HTTPStatusError):
         gos.fetch_tenders(scan=scan)
     assert not gos.guard.requires_probe(redis)
+
+
+@pytest.mark.parametrize(("status", "body", "reason"), [
+    (200, "<title>Login</title>", "login"),
+    (200, "<title>CAPTCHA</title>", "captcha"),
+    (403, "<title>Проверка безопасности</title><div class='h-captcha'>", "captcha"),
+    (200, "<title>Verification</title>", "verification"),
+    (403, "access denied", "403"),
+    (429, "slow down", "429"),
+])
+def test_incident_code_is_bounded_and_only_removed_after_success(redis, status, body, reason):
+    with pytest.raises(SourceBlocked):
+        guard.check_response(httpx.Response(status, text=body))
+    assert redis.get(guard._pending) == reason
+    redis.expire_timers()
+    token = guard.claim_probe()
+    guard.check_response(httpx.Response(200, text="<script src='captcha.js'></script>" + LISTING))
+    guard.complete_probe(token)
+    assert not redis.exists(guard._pending)
+
+
+def test_failed_probe_can_refine_diagnosis_without_losing_lease(redis):
+    def redirect(path):
+        with pytest.raises(SourceBlocked):
+            guard.check_redirect(httpx.Response(303, headers={"Location": path},
+                                                request=httpx.Request("GET", "https://icetrade.by/")))
+
+    redirect("/verification?token=private")
+    assert redis.get(guard._pending) == "verification"
+    redis.expire_timers()
+    token = guard.claim_probe()
+    redirect("/captcha/image?token=private")
+    assert redis.get(guard._pending) == "captcha"
+    assert redis.get(guard._cooldown) == token
+    assert "private" not in repr(redis.values)

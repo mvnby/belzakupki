@@ -7,6 +7,7 @@ from loguru import logger
 from redis import Redis
 from rq import get_current_job
 
+from worker import vitebsk_pilot
 from worker.source_guard import SourceBlocked
 from worker.sources.icetrade_by import IcetradeScan
 from worker.collection_metrics import count
@@ -76,18 +77,27 @@ def _ingest_sources(session, *, profiles, market_only: bool = False) -> tuple[li
     redis = get_redis()
     job = get_current_job()
     completed = job.meta.get("completed_sources", []) if job else []
-    for source_code, ingest in (
+    regional = profiles is None and vitebsk_pilot.enabled()
+    handlers = [
         ("gias_by", ingest_gias_tenders),
         ("goszakupki_by", ingest_goszakupki_tenders),
         ("icetrade_by", ingest_icetrade_tenders),
         ("butb_by", ingest_butb_tenders),
-    ):
+    ]
+    if regional:
+        handlers[0], handlers[1] = handlers[1], handlers[0]
+    for source_code, ingest in handlers:
         if source_code in completed:
             continue
         options = {"market_only": True} if market_only else {}
         limit = 20
         scan = None
-        if source_code == "goszakupki_by":
+        if regional:
+            scan = vitebsk_pilot.RegionalScan(redis, source_code)
+            options["scan"] = scan
+            limit = 60 if source_code in ("goszakupki_by", "icetrade_by") else 20
+            logger.info("Vitebsk regional search {} {}", source_code, scan.terms)
+        elif source_code == "goszakupki_by":
             limit = GOSZAKUPKI_SCAN_LIMIT if profiles is None else GOSZAKUPKI_PROFILE_LIMIT
             scan = GoszakupkiScan(redis, profiles, market_only=market_only)
             options["scan"] = scan
@@ -99,6 +109,12 @@ def _ingest_sources(session, *, profiles, market_only: bool = False) -> tuple[li
             limit = FEED_SCAN_LIMIT
             scan = GiasScan(redis)
             options["scan"] = scan
+        def record(state):
+            record_search(redis, source_code, profile_id, state)
+            if regional:
+                for ident in isolated_market_profile_ids():
+                    record_search(redis, source_code, ident, state)
+
         try:
             stats = ingest(session, profiles=profiles, limit=limit, commit=False, **options)
             session.commit()
@@ -108,25 +124,29 @@ def _ingest_sources(session, *, profiles, market_only: bool = False) -> tuple[li
             session.rollback()
             deferred = True
             count(source_code, "search_blocked")
-            record_search(redis, source_code, profile_id, "blocked")
+            record("blocked")
             logger.warning("RQ Worker: {} paused, continuing other sources", source_code)
         except Exception as exc:
             session.rollback()
             failures.append(f"ingest:{source_code}: {exc}")
-            record_search(redis, source_code, profile_id, "failed")
+            record("failed")
             logger.exception("RQ Worker: stage ingest:{} failed; continuing independent work", source_code)
         else:
             if isinstance(stats, IngestStats):
                 count(source_code, "candidates", stats.fetched)
                 count(source_code, "created", stats.created)
                 count(source_code, "matches", stats.matches)
+            if regional and scan.incomplete:
+                deferred = True
+                record("failed")
+                continue
             if scan is not None and scan.interrupted is True:
                 deferred = True
                 count(source_code, "partial_search")
-                record_search(redis, source_code, profile_id, "blocked")
+                record("blocked")
                 continue
             count(source_code, "search_ok")
-            record_search(redis, source_code, profile_id, "ok")
+            record("ok")
             if job:
                 completed.append(source_code)
                 job.meta["completed_sources"] = completed
@@ -231,6 +251,9 @@ def run_profile_task_job(profile_id: int) -> None:
             logger.warning("RQ Worker: profile {} is inactive or missing", profile_id)
             return
 
+        if vitebsk_pilot.shared_profile(profile_id):
+            logger.info("Regional collection already covers profile {}", profile_id)
+            return
         logger.info("RQ Worker: running profile {}", profile_id)
         market_only = profile_id in isolated_market_profile_ids()
         ingestion_options = {"market_only": True} if market_only else {}
@@ -335,7 +358,7 @@ def run_ingest_task_job(tenant_id: int | None = None) -> None:
             _run_stage(session, failures, "notify",
                        partial(dispatch_notifications, session, tenant_id=tenant_id, drain=True))
             # A recovery outage must never replay successful notifications.
-            if tenant_id is None:
+            if tenant_id is None and not vitebsk_pilot.enabled():
                 from worker.recovery import recover
 
                 try:

@@ -23,7 +23,7 @@ from worker.market_terms import market_keywords, market_search_profiles, market_
 from worker.source_guard import SourceBlocked, guard_for
 from worker.sources.proxy import source_client_options
 from worker.collection_metrics import count
-from worker import detail_queue, document_cache
+from worker import detail_queue, document_cache, vitebsk_pilot
 from worker.load_control import has_capacity
 from worker.resource_limits import positive_int_env
 from worker.sources.base import parse_deadline_string
@@ -184,11 +184,14 @@ def upsert_tender(
         if checked_gias:
             tender.raw_data = {**(tender.raw_data or {}), "gias_detail_checked_at": item["gias_detail_checked_at"]}
         if source.code in detail_queue.SOURCES and len(item.get("search_regions") or []) == 1:
-            tender.raw_data = {**(tender.raw_data or {}), "search_regions": item["search_regions"]}
+            if (tender.raw_data or {}).get("search_regions") != item["search_regions"]:
+                tender.is_matched_checked = False
+                tender.raw_data = {**(tender.raw_data or {}), "search_regions": item["search_regions"]}
         return tender, False
 
-    if source.code in detail_queue.SOURCES:
+    if source.code in detail_queue.SOURCES or vitebsk_pilot.enabled():
         tender.is_matched_checked = False
+    if source.code in detail_queue.SOURCES:
         item = {**item, "listing_changed_at": datetime.now(timezone.utc).isoformat()}
 
     tender.title = item["title"]
@@ -279,11 +282,18 @@ def matching_profiles(tender: Tender, profiles: list[SearchProfile], *, market_s
                 continue
 
         if profile.id in market_ids:
+            if vitebsk_pilot.enabled() and tender_region != "2":
+                continue
             result = score_text(
                 market_text(with_lots),
                 market_scoring_keywords(profile),
                 market_keywords(profile.negative_keywords),
             )
+        elif (profile.regions == ["2"] and vitebsk_pilot.shared_profile(profile.id)
+              and "кондиционер" in profile.keywords):
+            # Include inflected maintenance terms for the regional HVAC inbox.
+            keywords = market_keywords([*profile.keywords, "кондиционирование"])
+            result = score_text(market_text(text), keywords, market_keywords(profile.negative_keywords))
         else:
             result = score_text(with_lots if market_scan else text, profile.keywords, profile.negative_keywords)
 
@@ -428,7 +438,10 @@ def ingest_goszakupki_tenders(
     source = get_or_create_source(session, SOURCE_CODE, SOURCE_NAME, BASE_URL)
 
     scan_options = {"scan": scan} if scan is not None else {}
-    if profiles is not None:
+    if isinstance(scan, vitebsk_pilot.RegionalScan):
+        from worker.sources.goszakupki_by import fetch_dynamic_tenders
+        items = fetch_dynamic_tenders(scan.profiles(), limit=limit, balanced=True, scan=scan)
+    elif profiles is not None:
         from worker.sources.goszakupki_by import fetch_dynamic_tenders
         searches = market_search_profiles(profiles, targeted=True) if market_only else profiles
         items = fetch_dynamic_tenders(searches, limit=limit, balanced=market_only, **scan_options)
@@ -506,7 +519,9 @@ def ingest_icetrade_tenders(
         ICETRADE_BASE_URL,
     )
 
-    if profiles is not None:
+    if isinstance(scan, vitebsk_pilot.RegionalScan):
+        items = fetch_icetrade_dynamic(scan.profiles(), limit=limit, balanced=True, scan=scan)
+    elif profiles is not None:
         searches = market_search_profiles(profiles, targeted=True) if market_only else profiles
         items = fetch_icetrade_dynamic(searches, limit=limit, balanced=market_only,
                                        **({"scan": scan} if scan is not None else {}))
@@ -555,6 +570,7 @@ def ingest_butb_tenders(
     limit: int | None = None,
     commit: bool = True,
     market_only: bool = False,
+    scan=None,
 ) -> IngestStats:
     """Сбор тендеров с БУТБ (zakupki.butb.by)."""
     from worker.sources.butb_by import (
@@ -571,7 +587,9 @@ def ingest_butb_tenders(
         BUTB_BASE_URL,
     )
 
-    if market_only and profiles is not None:
+    if isinstance(scan, vitebsk_pilot.RegionalScan):
+        items = fetch_butb_market(scan.profiles(), limit=limit, vitebsk_pilot=True)
+    elif market_only and profiles is not None:
         items = fetch_butb_market(market_search_profiles(profiles), limit=limit)
     elif profiles is not None:
         items = fetch_butb_dynamic(profiles, limit=limit)
@@ -633,7 +651,9 @@ def ingest_gias_tenders(
         GIAS_BASE_URL,
     )
 
-    if market_only and profiles is not None:
+    if isinstance(scan, vitebsk_pilot.RegionalScan):
+        items = fetch_gias_market(scan.profiles(), limit=limit, vitebsk_pilot=True)
+    elif market_only and profiles is not None:
         items = fetch_gias_market(market_search_profiles(profiles), limit=limit)
     elif profiles is not None:
         items = fetch_gias_dynamic(profiles, limit=limit)
