@@ -342,6 +342,32 @@ A search blocked by the local guard is not a new denial. Inspect
 Any sample match warrants reviewing the filter. Counts cannot establish
 complete coverage during outages or quantify notices never listed.
 
+### Vitebsk document checks
+
+With VITEBSK_PILOT enabled, compare vitebsk_queue_now (regional direct
+matches and pilot keyword hits awaiting lot checks) with queue_now (all
+regions, including older work). Regional keywords justify checking a listing,
+never automatic publication. Regional recovery rotates through batches of
+24 open, matched market cards. Per global feed run it admits one GIAS
+detail or first-party file, one Goszakupki page and two Goszakupki files at
+most. A required access probe disables all recovery traffic to Goszakupki.
+Exact procedure references remain in stored source data. Never replay a
+browser session or supply an invented Referer.
+
+Run the following read-only report on BY to inspect original URLs, candidate
+pairs, verified file references, cached copies and local screening results.
+
+```sh
+docker exec belzakupki-worker-1 python -m worker.regional_documents
+```
+
+A missing pair is inconclusive, including when a GIAS snapshot is stale.
+A link alone never confirms a complete inventory. At most two cached files
+per run receive a local keyword check. Receipts expire after 24 hours (six
+hours for unreadable files). Absence of text or keywords never rejects a
+notice. Manager retains its separate qualification workflow. Only existing
+eligible CRM jobs may send cached text to their configured AI provider.
+
 ### Collection coverage and offline review
 
 GIAS runs first. For Goszakupki, a unique current GIAS publication with

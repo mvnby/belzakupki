@@ -29,7 +29,7 @@ from worker.resource_limits import positive_int_env
 from worker.sources.base import parse_deadline_string
 from worker.sources.region_codes import GOSZAKUPKI_REGION_MAP
 from worker.sources.canonical import preserve_canonical_reference
-from worker.sources.originals import retain_details, preserve_files, document_id, original_url, verified_files
+from worker.sources.originals import retain_details, preserve_files, document_id, original_url, verified_files, registry_files
 from worker.sources.goszakupki_by import (
     BASE_URL,
     fetch_hvac_vitebsk_tenders,
@@ -122,12 +122,18 @@ def upsert_tender(
     session: Session,
     source: TenderSource,
     item: dict[str, Any],
+    *, regional_scan: bool = False,
 ) -> tuple[Tender | None, bool]:
     """Вставляет новый или обновляет существующий тендер в базе данных.
 
     Сравнивает хеши контента. Возвращает кортеж (Tender, is_created).
     """
     external_id = str(item["external_id"])
+    # An actual pilot search can justify checking lots, never a keyword match.
+    pilot_hit = (regional_scan and source.code in detail_queue.SOURCES and item.get("search_regions") == ["2"]
+                 and item.get("search_text") in vitebsk_pilot.TERMS)
+    if pilot_hit:
+        item = {**item, "search_vitebsk_pilot": True}
     # Search context is evidence of location, not a new notice revision.
     item_hash = content_hash({k: v for k, v in item.items() if not k.startswith("search")}
                              if source.code in detail_queue.SOURCES else item)
@@ -184,9 +190,15 @@ def upsert_tender(
         if checked_gias:
             tender.raw_data = {**(tender.raw_data or {}), "gias_detail_checked_at": item["gias_detail_checked_at"]}
         if source.code in detail_queue.SOURCES and len(item.get("search_regions") or []) == 1:
-            if (tender.raw_data or {}).get("search_regions") != item["search_regions"]:
+            previous = tender.raw_data or {}
+            # Reconsider previously routed listings once, without changing their
+            # revision, requeuing every scan or disturbing existing retry timers.
+            new_pilot = pilot_hit and (not previous.get("search_vitebsk_pilot")
+                                        or previous.get("search_text") not in vitebsk_pilot.TERMS)
+            if new_pilot or previous.get("search_regions") != item["search_regions"]:
                 tender.is_matched_checked = False
-                tender.raw_data = {**(tender.raw_data or {}), "search_regions": item["search_regions"]}
+                tender.raw_data = {**previous, "search_regions": item["search_regions"],
+                                   "search_text": item.get("search_text"), "search_vitebsk_pilot": pilot_hit}
         return tender, False
 
     if source.code in detail_queue.SOURCES or vitebsk_pilot.enabled():
@@ -464,7 +476,9 @@ def ingest_goszakupki_tenders(
     matches = 0
 
     for item in items:
-        tender, was_created = upsert_tender(session, source, item)
+        tender, was_created = upsert_tender(
+            session, source, item, regional_scan=isinstance(scan, vitebsk_pilot.RegionalScan),
+        )
         if tender is None:
             continue
 
@@ -537,7 +551,9 @@ def ingest_icetrade_tenders(
     matches = 0
 
     for item in items:
-        tender, was_created = upsert_tender(session, source, item)
+        tender, was_created = upsert_tender(
+            session, source, item, regional_scan=isinstance(scan, vitebsk_pilot.RegionalScan),
+        )
         if tender is None:
             continue
 
@@ -727,13 +743,15 @@ def resolve_profile_niche(profile: SearchProfile) -> str:
     return "Общий поиск тендеров без заданной отраслевой специализации"
 
 
-def _original_for_analysis(canonical, name, url, path):
+def _original_for_analysis(canonical, name, url, path, *, cache_only=False):
     """Reuse only an exact public file. Redirects and partial downloads fail closed."""
     from contextlib import closing
     from worker.document_transport import download_document
 
     ident = document_id(name, url)
     cached = document_cache.cached_chunks(canonical, ident)
+    if cached is None and cache_only:
+        raise ValueError("Verified original is not cached")
     stream = cached if cached is not None else download_document(SOURCE_CODE, url, BASE_URL, timeout=20)
     with closing(stream), open(path, "wb") as target:
         for chunk in stream:
@@ -837,9 +855,7 @@ def run_ai_analysis_for_new_matches(
         from worker.sources.icetrade_by import fetch_tender_attachments
     elif source_code == "butb_by":
         from worker.sources.butb_by import fetch_tender_attachments
-    elif source_code == "gias_by":
-        fetch_tender_attachments = lambda url: []
-    else:
+    elif source_code != "gias_by":
         logger.error(f"Unknown source code: {source_code}")
         if _temp_dir_managed:
             shutil.rmtree(temp_dir, ignore_errors=True)
@@ -921,7 +937,18 @@ def run_ai_analysis_for_new_matches(
                                       (tender.raw_data or {}).get("original_inventory_complete") is False)
                         if isinstance(stored, list) and not incomplete:
                             attachments = stored
-                if attachments is None:
+                if source_code == "gias_by":
+                    # Discovery and downloads belong to recovery. The paid CRM
+                    # pipeline can read verified public bytes even during a pause.
+                    raw = tender.raw_data or {}
+                    key = original_url(source_code, tender.url, tender.external_id, raw)
+                    attachments = [f for f in registry_files(tender.url, tender.external_id, raw)
+                                   if document_cache.has_document(tender.url, document_id(f["name"], f["url"]))]
+                    if key:
+                        files = verified_files(key, raw.get("attachments"), raw["raw_data"].get("links"))
+                        attachments.extend(f for f in files if document_cache.has_document(
+                            key, document_id(f["name"], f["url"])))
+                elif attachments is None:
                     attachments = fetch_tender_attachments(tender.url)
                 logger.info(f"Found {len(attachments)} attachments for tender {tender.id}")
 
@@ -962,8 +989,13 @@ def run_ai_analysis_for_new_matches(
                         # Download
                         try:
                             canonical = original_url(source_code, tender.url, tender.external_id, raw_data)
-                            if canonical and verified_files(canonical, [att]):
-                                _original_for_analysis(canonical, file_name, file_url, local_path)
+                            if source_code == "gias_by" and att in registry_files(tender.url, tender.external_id, raw_data):
+                                _original_for_analysis(tender.url, file_name, file_url, local_path, cache_only=True)
+                            elif canonical and verified_files(canonical, [att]):
+                                _original_for_analysis(canonical, file_name, file_url, local_path,
+                                                       cache_only=source_code == "gias_by")
+                            elif source_code == "gias_by":
+                                raise ValueError("Unverified GIAS file")
                             else:
                                 if source_code == "goszakupki_by":
                                     from worker.sources.goszakupki_by import build_headers, should_verify_ssl
@@ -1051,6 +1083,12 @@ def run_ai_analysis_for_new_matches(
                                 os.remove(local_path)
 
                     text_content = "\n\n".join(text_parts)[:AI_DOCUMENT_TEXT_LIMIT]
+
+                if source_code == "gias_by":
+                    lots = (tender.raw_data or {}).get("lots") or []
+                    names = [str(lot["name"]) for lot in lots[:100] if isinstance(lot, dict) and lot.get("name")]
+                    context = "\n".join([tender.description or tender.title, *names])[:AI_DOCUMENT_TEXT_LIMIT // 3]
+                    text_content = (context + ("\n" + text_content if attachments and text_parts else ""))[:AI_DOCUMENT_TEXT_LIMIT]
 
                 # Analyze
                 analysis = analyze_tender_relevance(

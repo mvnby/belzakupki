@@ -92,7 +92,7 @@ def download_document(source_code: str, source_url: str, source_base_url: str, *
                 if upstream.is_redirect:
                     # A different path on the same host can be another procedure.
                     # Keep verified per-procedure originals bound to their exact URL.
-                    if source_code == "goszakupki_by" and "/get-file/" in urlparse(source_url).path:
+                    if source_code == "gias_by" or (source_code == "goszakupki_by" and "/get-file/" in urlparse(source_url).path):
                         raise DocumentError(502, "Publication document redirect is unavailable")
                     location = upstream.headers.get("location")
                     next_url = _safe_source_url(urljoin(current_url, location or ""), source_base_url)
@@ -108,10 +108,15 @@ def download_document(source_code: str, source_url: str, source_base_url: str, *
                     raise DocumentError(413, "Source document exceeds the download limit")
                 total = 0
                 for chunk in upstream.iter_bytes(chunk_size=64 * 1024):
-                    if guard and not total:
-                        guard.check_response(upstream, prefix=chunk)
+                    if not total:
+                        if guard:
+                            guard.check_response(upstream, prefix=chunk)
                         kind = upstream.headers.get("content-type", "").partition(";")[0].strip().lower()
-                        if source_code == "goszakupki_by" and (
+                        if source_code == "gias_by" and (
+                            kind.startswith("text/") or "json" in kind or kind.endswith(("/xml", "+xml"))
+                        ):
+                            raise DocumentError(502, "Unexpected GIAS content type")
+                        if source_code in ("goszakupki_by", "gias_by") and (
                             kind in {"text/html", "application/xhtml+xml"} or invalid_document_prefix(chunk)
                         ):
                             raise DocumentError(502, "Source returned a page instead of a document")

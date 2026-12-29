@@ -349,16 +349,8 @@ def run_ingest_task_job(tenant_id: int | None = None) -> None:
             logger.info("RQ Worker: Running local profile routing")
             _run_stage(session, failures, "routing", partial(_drain_local_profile_routing, session))
             
-            # 3. AI scoring / analysis for matched tenders
-            logger.info("RQ Worker: Running AI analyses for matches")
-            _run_stage(session, failures, "ai", partial(_drain_all_ai_analysis, session))
-            
-            # 4. Dispatch notifications
-            logger.info(f"RQ Worker: Dispatching notifications (tenant_id context: {tenant_id})")
-            _run_stage(session, failures, "notify",
-                       partial(dispatch_notifications, session, tenant_id=tenant_id, drain=True))
-            # A recovery outage must never replay successful notifications.
-            if tenant_id is None and not vitebsk_pilot.enabled():
+            # Populate the shared cache before AI. Recovery failures must not suppress notifications.
+            if tenant_id is None:
                 from worker.recovery import recover
 
                 try:
@@ -366,6 +358,15 @@ def run_ingest_task_job(tenant_id: int | None = None) -> None:
                 except Exception:
                     session.rollback()
                     logger.exception("Public evidence recovery deferred to next feed")
+
+            # 3. AI scoring / analysis for matched tenders
+            logger.info("RQ Worker: Running AI analyses for matches")
+            _run_stage(session, failures, "ai", partial(_drain_all_ai_analysis, session))
+
+            # 4. Dispatch notifications
+            logger.info(f"RQ Worker: Dispatching notifications (tenant_id context: {tenant_id})")
+            _run_stage(session, failures, "notify",
+                       partial(dispatch_notifications, session, tenant_id=tenant_id, drain=True))
             _raise_stage_failures(failures)
 
         logger.info(f"RQ Worker: Ingest task for tenant_id={tenant_id} completed successfully")

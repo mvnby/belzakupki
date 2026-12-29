@@ -366,3 +366,111 @@ def test_unrelated_native_write_does_not_invalidate_provider_check(pair, monkeyp
     detail_queue.drain(session, redis)
     fetch.assert_not_called()
     assert task.completed_at and card.raw_data["search_regions"] == ["2"]
+
+
+def _regional(pair, monkeypatch):
+    session, redis, original, mirror = pair
+    monkeypatch.setenv("VITEBSK_PILOT", "true")
+    monkeypatch.setenv("INTEGRATION_MARKET_PROFILE_IDS", str(mirror.matches[0].profile_id))
+    monkeypatch.delenv("INTEGRATION_PROFILE_IDS", raising=False)
+    monkeypatch.delenv("REDIS_URL", raising=False)
+    mirror.raw_data = {**mirror.raw_data, "region": "2"}
+    session.commit()
+    return pair
+
+
+def test_pilot_file_first_then_local_analysis_and_replay(pair, monkeypatch):
+    from worker.regional_documents import report
+    from worker import regional_documents
+    session, redis, original, mirror = _regional(pair, monkeypatch)
+    redis.blocked = False
+    download = Mock(side_effect=lambda *a, **k: (x for x in [b"%PDF-1.6 test"]))
+    monkeypatch.setattr(recovery, "download_document", download)
+    extract = Mock(return_value="Техническое обслуживание кондиционеров")
+    monkeypatch.setattr(regional_documents, "_extract", extract)
+    stats = recovery.recover(session, redis)
+    assert stats["saved_files"] == stats["screen_hvac"] == stats["linked"] == 1
+    recovery.goszakupki_by.fetch_tender_html.assert_not_called()
+    assert download.call_args.args == (GOS, FILE, BASE)
+    result, = report(session, redis)
+    assert result["origin"] == KEY and result["paired_id"] == original.id
+    assert result["files"][0]["screen"]["terms"] == ["кондиционер"]
+    redis.blocked = True
+    assert not recovery.recover(session, redis)["errors"]
+    assert extract.call_count == download.call_count == 1
+
+
+def test_pilot_missing_index_retains_reference_and_waits_for_guard(pair, monkeypatch):
+    session, redis, original, mirror = _regional(pair, monkeypatch)
+    mirror.raw_data = {**mirror.raw_data, "raw_data": {**PROVIDER, "links": []}}
+    session.commit()
+    assert recovery.recover(session, redis)["needs_index"] == 1
+    recovery.goszakupki_by.fetch_tender_html.assert_not_called()
+    redis.blocked = False
+    fetch = Mock(side_effect=SourceBlocked("paused"))
+    monkeypatch.setattr(recovery.goszakupki_by, "fetch_tender_html", fetch)
+    stats = recovery.recover(session, redis)
+    assert stats["pages"] == 1 and not stats["errors"]
+    assert fetch.call_args.args == (KEY,)
+    assert original_url(GIAS, mirror.url, mirror.external_id, mirror.raw_data) == KEY
+    recovery.download_document.assert_not_called()
+
+
+@pytest.mark.parametrize("reason", ["closed", "expired", "unknown", "foreign", "other_profile"])
+def test_pilot_recovery_scoped_to_active_regional_matches(pair, monkeypatch, reason):
+    session, redis, original, mirror = _regional(pair, monkeypatch)
+    if reason == "closed":
+        mirror.status = "closed"
+    if reason == "expired":
+        mirror.deadline_at = datetime.now(timezone.utc) - timedelta(minutes=1)
+    if reason in ("unknown", "foreign"):
+        mirror.raw_data = {**mirror.raw_data, "region": "1" if reason == "foreign" else None}
+    if reason == "other_profile":
+        monkeypatch.setenv("INTEGRATION_MARKET_PROFILE_IDS", "777")
+    session.commit()
+    redis.blocked = False
+    assert not recovery.recover(session, redis)["checked"]
+    recovery.download_document.assert_not_called()
+    recovery.goszakupki_by.fetch_tender_html.assert_not_called()
+
+
+def test_first_party_registry_file_uses_its_own_host_and_cache_during_gos_pause(pair, monkeypatch):
+    from worker import regional_documents
+    session, redis, original, mirror = _regional(pair, monkeypatch)
+    url = "https://gias.by/public/test.docx"
+    links = [dict(LINK, link=target) for target in [url, "https://gias.by.evil/a", "https://gias.by@evil/a"]]
+    mirror.raw_data = dict(mirror.raw_data, raw_data=dict(PROVIDER, links=links))
+    session.commit()
+    download = Mock(side_effect=lambda *a, **k: (x for x in [b"file"]))
+    monkeypatch.setattr(recovery, "download_document", download)
+    monkeypatch.setattr(regional_documents, "_extract", lambda _: "сплит-системы")
+    stats = recovery.recover(session, redis)
+    assert stats["registry_links"] == stats["saved_files"] == stats["screen_hvac"] == 1
+    download.assert_called_once_with(GIAS, url, "https://gias.by", timeout=6)
+    recovery.goszakupki_by.fetch_tender_html.assert_not_called()
+    report, = regional_documents.report(session, redis)
+    assert report["files"][0]["cached"]
+
+
+def test_regional_reader_runs_in_child_and_detects_real_docx(tmp_path):
+    from docx import Document
+    from worker.regional_documents import _extract
+    doc = Document()
+    doc.add_paragraph("Поставка кондиционеров")
+    path = tmp_path / "test.docx"
+    doc.save(path)
+    assert "кондиционеров" in _extract(str(path))
+
+
+def test_partial_original_manifest_never_becomes_complete(pair, monkeypatch):
+    session, redis, original, mirror = _regional(pair, monkeypatch)
+    mirror.raw_data = dict(mirror.raw_data, raw_data=dict(PROVIDER, links=[]))
+    session.commit()
+    redis.blocked = False
+    monkeypatch.setattr(recovery.goszakupki_by, "fetch_tender_html", lambda *a, **k: "detail")
+    monkeypatch.setattr(recovery.goszakupki_by, "details_with_files", lambda *a: {
+        "attachments": [ATT, dict(ATT, url=FILE.replace("123", "124"))]})
+    monkeypatch.setattr(recovery, "download_document", Mock(side_effect=SourceBlocked()))
+    assert not recovery.recover(session, redis)["errors"]
+    assert original.raw_data["original_inventory_complete"] is False
+    assert mirror.raw_data["original_inventory_complete"] is False
