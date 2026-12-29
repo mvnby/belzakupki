@@ -174,3 +174,33 @@ def test_api_public_inventory_and_uncached_download_use_honor(monkeypatch, route
     url = inventory.attachments[0]["url"]
     assert b"".join(_download_document("goszakupki_by", url, gos.BASE_URL)) == b"%PDF-1.7 original"
     assert routed == [("goszakupki.by", b"honor-proxy")] * 4
+
+
+def test_gias_analysis_uses_cached_original_and_preserves_lots(monkeypatch, tmp_path):
+    from worker.document_cache import store_document
+    from worker.sources.originals import document_id
+    from worker import document_transport
+    from unittest.mock import Mock
+
+    key = "https://goszakupki.by/marketing/view/789"
+    url = "https://goszakupki.by/marketing/get-file/789?c=detail&f=0&download=1"
+    monkeypatch.setenv("DOCUMENT_CACHE_DIR", str(tmp_path))
+    assert store_document(key, document_id("TZ.pdf", url), iter([b"%PDF-1.6 test"]))
+    match = MagicMock(id=1)
+    match.profile.tenant_id = None
+    tender = match.tender
+    tender.id, tender.external_id, tender.description = 1, "123", "Описание"
+    tender.url = "https://gias.by/gias/#/purchase/current/123"
+    tender.raw_data = {"lots": [{"name": "Монтаж"}], "raw_data": {
+        "purchaseGiasId": "123", "auctionUrl": key, "links": [{"name": "TZ.pdf", "link": url}]}}
+    session = MagicMock()
+    session.execute.return_value.scalars.return_value = [match]
+    monkeypatch.setattr(document_transport, "download_document", Mock(side_effect=AssertionError))
+    monkeypatch.setattr(deepseek_client, "is_ai_provider_configured", lambda tenant: True)
+    monkeypatch.setattr(deepseek_client, "analyze_relevance_by_metadata", lambda **kw: {"relevant": True})
+    analyze = MagicMock(return_value={"relevant": True})
+    monkeypatch.setattr(deepseek_client, "analyze_tender_relevance", analyze)
+    monkeypatch.setattr(text_extractor, "extract_text_from_file", lambda path: "Кондиционер")
+    run_ai_analysis_for_new_matches(session, "gias_by")
+    assert all(t in analyze.call_args.kwargs["documents_text"] for t in ("Кондиционер", "Монтаж", "Описание"))
+    document_transport.download_document.assert_not_called()

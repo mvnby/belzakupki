@@ -149,7 +149,7 @@ def _cohorts(conn, start, end):
     return totals
 
 
-def _queue(conn, now):
+def _queue(conn, now, *, regional=False):
     from sqlalchemy import func, select
     from belzakupki_db.models import DetailTask, Tender, TenderSource
 
@@ -160,6 +160,9 @@ def _queue(conn, now):
     ).select_from(DetailTask).join(Tender, Tender.id == DetailTask.tender_id).join(
         TenderSource, TenderSource.id == Tender.source_id
     ).where(DetailTask.completed_at.is_(None), TenderSource.code.in_(SOURCES)).group_by(TenderSource.code)
+    if regional:
+        from worker.detail_queue import regional_queue_filter
+        query = query.where(regional_queue_filter())
     queue = {code: dict(pending=0, expired=0, ready=0, oldest_minutes=None) for code in HTTP_SOURCES}
     for code, pending, oldest, expired, ready in conn.execute(query):
         if not oldest.tzinfo:
@@ -251,7 +254,7 @@ def report(conn, redis, *, until, hours=48, hourly=False):
     pivot = end - hours * HOUR
     step = (1 if hourly else 24) * HOUR
     return dict(
-        hours=hours, queue_now=_queue(conn, _now()),
+        hours=hours, queue_now=_queue(conn, _now()), vitebsk_queue_now=_queue(conn, _now(), regional=True),
         interpretation="UTC. New cards by first save and current market matches. Observed hours have at least "
                        "one event. Missing telemetry is unknown. HTTP metrics cover Goszakupki and IceTrade. "
                        "Repeat estimates exclude warmups. Pause durations include recorded denials and technical pauses.",

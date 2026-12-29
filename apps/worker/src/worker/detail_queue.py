@@ -67,6 +67,18 @@ def schedule(session, tender, source, matches, *, targeted=False):
     count(source, "detail_queued")
 
 
+def regional_queue_filter():
+    raw = Tender.raw_data
+    targeted = ((DetailTask.priority == 1)
+                & raw["search_vitebsk_pilot"].as_boolean().is_(True)
+                & raw["search_text"].as_string().in_(vitebsk_pilot.TERMS))
+    return (raw["search_regions"] == ["2"]) & ((DetailTask.priority == 0) | targeted)
+
+
+def _pilot_due(due):
+    return due.where(regional_queue_filter()) if vitebsk_pilot.enabled() else due
+
+
 def _batch(session, source, now):
     due = (select(DetailTask.tender_id).join(Tender).join(TenderSource)
            .where(TenderSource.code == source, TenderSource.is_active.is_(True),
@@ -78,12 +90,12 @@ def _batch(session, source, now):
         session.commit()
         count(source, "detail_expired", len(expired))
     due = due.where(Tender.deadline_at.is_(None) | (Tender.deadline_at > now))
-    if vitebsk_pilot.enabled():
-        due = due.where(Tender.raw_data["search_regions"][0].as_string() == "2",
-                        DetailTask.priority == 0)
+    due = _pilot_due(due)
     # Reserve one slot for old work even under a constant influx of new matches.
     urgent = case((Tender.deadline_at <= now + timedelta(hours=12), 0), else_=1)
-    first = list(session.scalars(due.order_by(urgent, DetailTask.priority,
+    # In the pilot keep the first two slots for direct matches before exploring lots.
+    order = (DetailTask.priority, urgent) if vitebsk_pilot.enabled() else (urgent, DetailTask.priority)
+    first = list(session.scalars(due.order_by(*order,
                                  Tender.deadline_at.asc().nulls_last(), DetailTask.ready_at,
                                  DetailTask.tender_id).limit(2)))
     oldest = session.scalar(due.where(DetailTask.tender_id.not_in(first))
@@ -103,9 +115,7 @@ def _offline_batch(session, redis, now, first):
                   DetailTask.completed_at.is_(None), DetailTask.ready_at <= now,
                   DetailTask.tender_id.not_in(first), Tender.deadline_at > now)
            .order_by(DetailTask.tender_id).limit(24))
-    if vitebsk_pilot.enabled():
-        due = due.where(Tender.raw_data["search_regions"][0].as_string() == "2",
-                        DetailTask.priority == 0)
+    due = _pilot_due(due)
     rows = list(session.scalars(due.where(DetailTask.tender_id > after)))
     if after and not rows:
         rows = list(session.scalars(due))

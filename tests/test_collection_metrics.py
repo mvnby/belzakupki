@@ -164,6 +164,7 @@ def test_two_window_report_keeps_missing_telemetry_unknown_and_counts_unique_car
     assert row["market_cards"] == 1 and row["market_cards_per_100_requests"] == 50
     assert row["estimated_repeat_requests"] == 1 and row["counters"]["detail_done"] == 3
     assert row["observed_pause_seconds"] == 3600
+    assert result["vitebsk_queue_now"][GOS]["pending"] == 0
     assert result["queue_now"][GOS] == dict(pending=1, expired=1, ready=1, oldest_minutes=120)
     assert result["current"]["sources"][ICE]["counters"] is None
     assert "private" not in json.dumps(result).lower()

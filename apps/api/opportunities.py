@@ -23,6 +23,7 @@ from apps.api.goszakupki_document_inventory import (
 from belzakupki_db.integration_scope import isolated_market_profile_ids
 from belzakupki_db.models import SearchProfile, Tender, TenderDocument, TenderMatch, Tenant, TenderSource
 from belzakupki_db.session import get_session
+from worker.gias_evidence import find_mirrors, from_mirror
 from worker.sources.canonical import tender_canonical_url
 from worker.source_guard import SourceBlocked, guard_for
 from worker.document_cache import cached_chunks
@@ -343,8 +344,33 @@ def _extend_inventory(saved, incoming, complete):
     return complete and known == current
 
 
+def _gias_evidence(tender: Tender, session: Session) -> tuple[dict[str, tuple[str, str]], list]:
+    """Read only public file references from one current, unambiguous counterpart."""
+    if tender.source.code != GOS or not tender.source.is_active or not tender.deadline_at:
+        return {}, []
+    key = original_url(GOS, tender.url, tender.external_id, tender.raw_data or {})
+    if not key:
+        return {}, []
+    mirror_id = find_mirrors(session, [tender.id]).get(tender.id)
+    mirror = session.get(Tender, mirror_id) if mirror_id else None
+    if not mirror or not isinstance(mirror.raw_data, dict):
+        return {}, []
+    try:
+        # The second value certifies lots only, never the document inventory.
+        evidence, complete_lots = from_mirror(tender, mirror)
+    except (AttributeError, TypeError, ValueError):
+        # Malformed legacy JSON cannot supply evidence for another card.
+        return {}, []
+    if evidence is None:
+        return {}, []
+    raw = mirror.raw_data
+    files = verified_files(key, raw.get("attachments"), raw["raw_data"].get("links"))
+    return _attachment_links(files, BASE)[0], evidence["lots"] if complete_lots else []
+
+
 def _document_links(
     tender: Tender, session: Session, *, include_text: bool = True, requested_id: str | None = None,
+    mirror_links: dict[str, tuple[str, str]] | None = None,
 ) -> tuple[list[TenderDocumentLink], bool, str | None]:
     code = tender.source.code
     links, complete, origin = _saved_documents(tender, code != GIAS or _gos_enabled(session))
@@ -352,6 +378,10 @@ def _document_links(
     key = origin
     if code == GOS and tender.source.is_active:
         key = original_url(GOS, tender.url, tender.external_id, tender.raw_data or {})
+        if key and not complete and requested_id not in links:
+            if mirror_links is None:
+                mirror_links, _ = _gias_evidence(tender, session)
+            _extend_inventory(links, mirror_links, False)
     if origin and not complete and requested_id not in links:
         # Only public file metadata crosses profiles. Never expose the mirror's
         # extracted text, identity as an authorized tender or customer details.
@@ -362,7 +392,9 @@ def _document_links(
         if mirror and original_url(GOS, mirror.url, mirror.external_id, mirror.raw_data or {}) == origin:
             native, checked, _ = _saved_documents(mirror, True)
             complete = _extend_inventory(links, native, checked)
-    if key and not complete and requested_id not in links:
+    provider = (tender.raw_data or {}).get("raw_data") or {}
+    listed = mirror_links or (origin and verified_files(origin, provider.get("links")))
+    if key and not complete and requested_id not in links and (requested_id is not None or not listed):
         live = refresh_inventory(key)
         if live is not None:
             current, checked = _gos_files(key, live.attachments, live.complete)
@@ -395,7 +427,7 @@ def _goszakupki_inventory(tender: Tender) -> PublicInventory | None:
     return None
 
 
-def _tender_lots(tender: Tender) -> tuple[list[dict[str, Any]], bool | None]:
+def _tender_lots(tender: Tender, *, allow_refresh: bool = True) -> tuple[list[dict[str, Any]], bool | None]:
     data = tender.raw_data or {}
     raw = data.get("lots")
     rows = [lot for lot in raw if isinstance(lot, dict)] if isinstance(raw, list) else []
@@ -404,7 +436,7 @@ def _tender_lots(tender: Tender) -> tuple[list[dict[str, Any]], bool | None]:
     verified = [lot for lot in rows if _identified_lot(lot)]
     if data.get("lot_inventory_complete") is True and verified and len(verified) == len(raw):
         return verified[:MAX_LOTS], len(verified) <= MAX_LOTS
-    live = _goszakupki_inventory(tender)
+    live = _goszakupki_inventory(tender) if allow_refresh else None
     if live and live.lots:
         return list(live.lots), live.lots_complete
     return verified[:MAX_LOTS], False
@@ -497,8 +529,17 @@ def tender_detail(
 
 def _tender_detail_response(tender: Tender, session: Session, *, include_customer: bool = True) -> TenderDetail:
     raw = tender.raw_data or {}
-    documents, document_inventory_complete, origin = _document_links(tender, session, include_text=include_customer)
-    lots, lot_inventory_complete = _tender_lots(tender)
+    mirror_links, mirror_lots = {}, []
+    if tender.source.code == GOS and not _saved_documents(tender, True)[1]:
+        mirror_links, mirror_lots = _gias_evidence(tender, session)
+    documents, document_inventory_complete, origin = _document_links(
+        tender, session, include_text=include_customer, mirror_links=mirror_links,
+    )
+    # A separate lot lookup must not reopen the page just avoided for files.
+    if mirror_lots:
+        lots, lot_inventory_complete = mirror_lots[:MAX_LOTS], len(mirror_lots) <= MAX_LOTS
+    else:
+        lots, lot_inventory_complete = _tender_lots(tender, allow_refresh=not mirror_links)
     return TenderDetail(
         source=tender.source.code,
         external_id=tender.external_id or "",
@@ -543,6 +584,8 @@ def _tender_document_response(tender: Tender, document_id: str, session: Session
     source, base = tender.source.code, tender.source.base_url
     if key:
         source, base = GOS, BASE
+    elif source == GIAS:
+        key = tender.url
     elif source == GOS and getattr(tender, "url", None):
         key = original_url(GOS, tender.url, tender.external_id, tender.raw_data or {})
     document = next((item for item in documents if item.id == document_id), None)

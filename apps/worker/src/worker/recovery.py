@@ -12,7 +12,10 @@ from sqlalchemy import and_, or_, select
 from sqlalchemy.orm import Session
 
 from belzakupki_db.models import SearchProfile, Tender, TenderMatch, TenderSource
-from worker import document_cache
+from belzakupki_db.market_scope import OPEN_STATES
+from worker.regional_documents import regional_ids, screen
+from worker import document_cache, vitebsk_pilot
+from worker.collection_metrics import count
 from worker.gias_evidence import find_mirrors, from_mirror, with_files
 from worker.load_control import has_capacity
 from worker.document_transport import download_document
@@ -20,7 +23,7 @@ from worker.ingest import make_json_serializable
 from worker.source_guard import SourceBlocked, guard_for
 from worker.sources import gias_by, goszakupki_by
 from worker.sources.canonical import preserve_canonical_reference
-from worker.sources.originals import BASE, GIAS, GOS, document_id, fill_details, original_url, retain_details, verified_files
+from worker.sources.originals import BASE, GIAS, GOS, document_id, fill_details, original_url, retain_details, verified_files, registry_files
 
 
 def _candidates(session, redis, now):
@@ -28,6 +31,20 @@ def _candidates(session, redis, now):
     matched = select(TenderMatch.id).join(SearchProfile).where(
         TenderMatch.tender_id == Tender.id, SearchProfile.is_active.is_(True),
     ).exists()
+    if vitebsk_pilot.enabled():
+        # Regional results only. Never spend the pilot budget on historical
+        # matches from other tenants, unknown regions or expired procedures.
+        cursor = "belzakupki:regional:after"
+        after = int(redis.get(cursor) or 0)
+        ids = regional_ids(session, now, after)
+        if after and not ids:
+            ids = regional_ids(session, now)
+        if not ids:
+            return []
+        redis.set(cursor, str(ids[-1]) if len(ids) == 24 else "0", ex=86400)
+        stamps = redis.mget([_turn(i) for i in ids])
+        ordered = sorted(zip(ids, stamps), key=lambda pair: float(pair[1] or 0))
+        return [(ident, True) for ident, _ in ordered[:24]]
     cutoff = now - timedelta(days=30)
     # Prioritize the historic AI erasure where the provider still has an index.
     lost = and_(TenderSource.code == GIAS, Tender.raw_data["attachments"][0].as_string().is_(None),
@@ -105,12 +122,16 @@ class Recovery:
         self.mirrors = {}
         self.started = monotonic()
         self.attempted = False
-        self.remaining = {"gias": 6, "pages": 8, "files": 12}
+        self.pilot = vitebsk_pilot.enabled()
+        self.remaining = ({"gias": 1, "pages": 1, "files": 2} if self.pilot
+                          else {"gias": 6, "pages": 8, "files": 12})
+        self.logged = set()
+        self.screens = 2
 
     def _take(self, kind, active):
         if kind != "gias" and not has_capacity(GOS, maintenance=True):
             return False
-        floor = {"gias": 1, "pages": 2, "files": 2}[kind] if active else 0
+        floor = {"gias": 1, "pages": 2, "files": 2}[kind] if active and not self.pilot else 0
         if self.remaining[kind] <= floor or monotonic() - self.started >= (65 if active else 90):
             return False
         self.attempted = True
@@ -126,7 +147,8 @@ class Recovery:
             html = goszakupki_by.fetch_tender_html(key, timeout=4, max_page_bytes=2 * 1024**2)
             result = goszakupki_by.details_with_files(html, key)
             self.redis.set(retry, "1", ex=86400 if active else 7 * 86400)
-            if result.get("attachments") or result.get("unp") or result.get("lot_inventory_complete"):
+            if (result.get("attachments") or result.get("unp") or result.get("lot_inventory_complete")
+                    or result.get("original_inventory_complete")):
                 return result
         except SourceBlocked:
             self.available = False
@@ -135,26 +157,32 @@ class Recovery:
             self.redis.set(retry, "1", ex=6 * 3600)
         return {}
 
-    def _cache(self, key, files, active):
-        if not self.available or not document_cache.cache_ready():
+    def _cache(self, key, files, active, source=GOS):
+        if source == GIAS and (gias_by.detail_paused() or self.redis.get("belzakupki:gias:files:paused")):
+            return
+        if (source == GOS and not self.available) or not document_cache.cache_ready():
             return
         for file in files[:100]:
             ident = document_id(file["name"], file["url"])
             retry = f"belzakupki:recovery:file:{ident}"
             if document_cache.has_document(key, ident) or self.redis.get(retry):
                 continue
-            if not self._take("files", active):
+            if not self._take("files" if source == GOS else "gias", active):
                 return
             try:
-                with closing(download_document(GOS, file["url"], BASE, timeout=6)) as chunks:
+                base = BASE if source == GOS else gias_by.BASE_URL
+                with closing(download_document(source, file["url"], base, timeout=6)) as chunks:
                     if document_cache.store_document(key, ident, chunks):
                         self.stats["saved_files"] += 1
                         continue
             except SourceBlocked:
                 self.available = False
                 return
-            except (ValueError, httpx.HTTPError, OSError):
-                pass
+            except (ValueError, httpx.HTTPError, OSError) as exc:
+                if source == GIAS and isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code in (403, 429):
+                    retry_after = exc.response.headers.get("Retry-After", "")
+                    delay = int(retry_after) if retry_after.isdecimal() and len(retry_after) <= 9 else 86400
+                    self.redis.set("belzakupki:gias:files:paused", "1", ex=max(delay, 3600))
             self.stats["file_errors"] += 1
             self.redis.set(retry, "1", ex=6 * 3600)
 
@@ -163,6 +191,7 @@ class Recovery:
         if not tender or not tender.source.is_active:
             return
         code, external_id, url = tender.source.code, tender.external_id, tender.url
+        deadline = tender.deadline_at
         before = tender.raw_data or {}
         raw = before
         reused = False
@@ -178,12 +207,33 @@ class Recovery:
                               or (not raw.get("lots") and not raw.get("gias_detail_complete"))):
             if self._take("gias", active):
                 try:
-                    raw = _refresh_gias(raw, external_id)
+                    fresh = _refresh_gias(raw, external_id)
+                    if self.pilot:
+                        # An amendment must be reconciled by normal ingest, not
+                        # pasted onto a card with an older deadline or region.
+                        stamp = datetime.fromisoformat(fresh.get("deadline_at") or "")
+                        saved = deadline if deadline.tzinfo else deadline.replace(tzinfo=timezone.utc)
+                        if (stamp != saved or stamp <= datetime.now(timezone.utc)
+                                or (fresh.get("status") or "").strip().casefold() not in OPEN_STATES
+                                or fresh.get("region") != "2"):
+                            self.stats["changed"] += 1
+                            return
+                    raw = fresh
                 except (ValueError, TypeError, KeyError, httpx.HTTPError) as exc:
                     self.stats["gias_errors"] += 1
                     if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code in {403, 429}:
                         self.remaining["gias"] = 0
         key = original_url(code, url, external_id, raw)
+        if self.pilot and code == GIAS:
+            direct = registry_files(url, external_id, raw)
+            if direct:
+                self._cache(url, direct, active, GIAS)
+                self._screen(url, direct)
+                self.stats["registry_links"] += len(direct)
+                if not key or not verified_files(key, raw.get("attachments"), raw["raw_data"].get("links")):
+                    self.stats["updated"] += _save(session, ident, before, raw)
+                    session.commit()
+                    return
         if not key or not gos_enabled:
             self.stats["updated"] += _save(session, ident, before, raw)
             session.commit()
@@ -207,14 +257,29 @@ class Recovery:
         # Reuse the GIAS document index first. On the next pass verify the
         # native inventory separately, even if its structured lots are complete.
         new_files = reused and raw.get("attachments") != before.get("attachments")
+        if self.pilot:
+            known = verified_files(key, raw.get("attachments"), links, origin.get("attachments"))
+            if key not in self.logged:
+                self.logged.add(key)
+                self.stats["linked" if known else "needs_index"] += 1
+                logger.info("Regional documents tender={} origin={} verified_files={} available={}",
+                            ident, key, len(known), self.available)
+            # Do not open the listing just to rediscover an already usable file.
+            # Check completeness separately once all available files are cached.
+            pending = (document_id(f["name"], f["url"]) for f in known[:100])
+            new_files = new_files or (document_cache.cache_ready() and any(
+                not document_cache.has_document(key, fid)
+                and not self.redis.get(f"belzakupki:recovery:file:{fid}") for fid in pending))
         if not new_files and not origin.get("original_inventory_complete") and not raw.get("original_inventory_complete"):
             details = self._fetch_page(key, active)
             if details:
                 origin = fill_details(fill_details(native, details), origin)
                 page_files = verified_files(key, details.get("attachments"))
                 origin = with_files(origin, key, page_files)
-                if page_files and len(page_files) == len(details["attachments"]):
-                    origin["original_inventory_complete"] = True
+                origin["original_inventory_complete"] = (
+                    bool(page_files) and len(page_files) == len(details["attachments"])
+                    or not verified_files(key, raw.get("attachments"), links, origin.get("attachments")) and details.get("original_inventory_complete") is True
+                )
 
         files = verified_files(key, raw.get("attachments"), links, origin.get("attachments"))
         previous_urls = {f["url"] for f in verified_files(key, origin.get("attachments"))}
@@ -232,6 +297,21 @@ class Recovery:
         self.stats["updated"] += _save(session, ident, before, raw)
         session.commit()
         self._cache(key, files, active)
+        if self.pilot:
+            self._screen(key, files)
+
+    def _screen(self, key, files):
+        for file in files[:100]:
+            if not self.screens or monotonic() - self.started >= 53:
+                break
+            try:
+                state = screen(self.redis, key, file)
+            except Exception as exc:
+                logger.warning("Local document check deferred for {} ({})", key, type(exc).__name__)
+                state = "error"
+            if state:
+                self.screens -= 1
+                self.stats["screen_" + state] += 1
 
 
 def recover(session: Session, redis):
@@ -257,5 +337,8 @@ def recover(session: Session, redis):
     # entire working set fits in one batch and the first upstream calls fail.
     for _, ident in sorted(visited, key=lambda row: row[0]):
         redis.set(_turn(ident), str(time()), ex=31 * 86400)
+    if run.pilot:
+        for metric, value in run.stats.items():
+            count(GOS, "regional_" + metric, value)
     logger.info("Public evidence recovery: gos_available={} {}", run.available, dict(run.stats))
     return run.stats

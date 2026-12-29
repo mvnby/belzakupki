@@ -112,3 +112,26 @@ def retain_details(source, incoming, previous):
     result = fill_details(incoming, previous)
     key = tender_canonical_url(source, incoming.get("url"), incoming)
     return preserve_files(key, result, previous)
+
+
+def registry_files(url, external_id, raw):
+    """First-party links from a verified GIAS detail, never a URL inferred from a title."""
+    provider = raw.get("raw_data")
+    if (not isinstance(provider, dict) or raw.get("gias_detail_complete") is not True
+            or not re.fullmatch(r"[a-zA-Z0-9-]{1,128}", str(external_id or ""))
+            or url != f"https://gias.by/gias/#/purchase/current/{external_id}"
+            or str(provider.get("purchaseGiasId")) != str(external_id)
+            or not isinstance(provider.get("links"), list)):
+        return []
+    files = {}
+    for link in provider["links"]:
+        if not isinstance(link, dict):
+            continue
+        target = link.get("link")
+        name = link.get("name") or link.get("description") or "Документ"
+        if (isinstance(target, str) and len(target) <= 2048
+                and re.fullmatch(r"https://gias\.by/[^/\\#\s\x00-\x1f\x7f][^\\#\s\x00-\x1f\x7f]*", target)
+                and isinstance(name, str) and 0 < len(name.strip()) <= 500
+                and not re.search(r"[\x00-\x1f\x7f]", name)):
+            files.setdefault(target, dict(url=target, name=name.strip()))
+    return list(files.values())

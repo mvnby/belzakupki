@@ -53,7 +53,8 @@ def run_local_profile_routing(session: Session, *, through_id: int | None = None
         matched_count += matches_count
         source_code = tender.source.code if tender.source else "goszakupki_by"
         if session.info.get("queue_details") and source_code in detail_queue.SOURCES:
-            detail_queue.schedule(session, tender, source_code, matches_count)
+            detail_queue.schedule(session, tender, source_code, matches_count,
+                                  targeted=(tender.raw_data or {}).get("search_vitebsk_pilot") is True)
         elif matches_count > 0:
             matched_tenders.append((tender.id, matches_count, source_code))
             
