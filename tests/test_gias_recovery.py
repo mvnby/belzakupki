@@ -474,3 +474,20 @@ def test_partial_original_manifest_never_becomes_complete(pair, monkeypatch):
     assert not recovery.recover(session, redis)["errors"]
     assert original.raw_data["original_inventory_complete"] is False
     assert mirror.raw_data["original_inventory_complete"] is False
+
+
+def test_regional_ocr_has_own_thread_budget_without_changing_worker(monkeypatch):
+    import os
+    from unittest.mock import MagicMock
+    from worker import regional_documents as regional
+
+    monkeypatch.setenv("OMP_THREAD_LIMIT", "4")
+    popen = MagicMock()
+    child = popen.return_value.__enter__.return_value
+    child.communicate.return_value = (b"document", None)
+    child.returncode = 0
+    monkeypatch.setattr(regional.subprocess, "Popen", popen)
+    assert regional._extract("example.pdf") == "document"
+    child.communicate.assert_called_once_with(timeout=12)
+    assert popen.call_args.kwargs["env"]["OMP_THREAD_LIMIT"] == "1"
+    assert os.environ["OMP_THREAD_LIMIT"] == "4"
