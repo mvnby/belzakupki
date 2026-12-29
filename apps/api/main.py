@@ -77,6 +77,8 @@ from apps.api.health import router as health_router
 from apps.api.invitations import router as invitations_router
 from apps.api.opportunities import router as opportunities_router
 from apps.api.tender_market import router as tender_market_router
+from apps.api.manual_page import router as manual_router
+app.include_router(manual_router)
 app.include_router(health_router)
 app.include_router(invitations_router)
 app.include_router(opportunities_router)

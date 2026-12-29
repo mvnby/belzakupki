@@ -145,3 +145,12 @@ def test_no_credentials_in_errors(capsys):
         factory.return_value.request.side_effect = OSError(token)
         assert devbot.send(token, 8, "test") == (False, 0)
     assert token not in str(capsys.readouterr())
+
+
+def test_manual_document_reply_is_optional(monkeypatch):
+    from ops.honor.watch import devbot
+    def check(token, method, **fields):
+        assert fields["reply_parameters"] == {"message_id": 45, "allow_sending_without_reply": True}
+        return {"message_id": 46, "chat": {"id": 8, "type": "private"}}, 0
+    monkeypatch.setattr(devbot, "call", check)
+    assert devbot.send("123456:"+("x"*35), 8, "test", reply_to=45) == (True, 0)
