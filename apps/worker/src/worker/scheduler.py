@@ -17,6 +17,7 @@ from rq.exceptions import DuplicateJobError
 from worker.resource_limits import positive_int_env
 from worker.results_progress import results_check_due
 from worker.source_health import deferred_key
+from worker.vitebsk_pilot import shared_profile
 
 
 POLL_INTERVAL_SECONDS = positive_int_env("SCHEDULER_POLL_INTERVAL", 60)
@@ -119,6 +120,8 @@ def run_scheduler(*, redis: Redis | None = None) -> None:
                 now = datetime.now(timezone.utc)
 
                 for profile in profiles:
+                    if shared_profile(profile.id):
+                        continue
                     interval = _parse_interval_seconds(profile.schedule_interval or "")
                     if interval is None:
                         continue

@@ -153,3 +153,31 @@ def test_gias_and_gos_coverage_remain_independent_at_upgrade(tmp_path):
     assert state["deep"] and not state.get("gias_deep")
     monitor.tick(path, sample(400, page=45, gias_last_gap=251), 400, send)
     assert send.call_count == 3
+
+
+def test_reason_from_probe_without_disclosing_urls():
+    with patch.object(source_probe.subprocess, "run") as run:
+        run.return_value.stdout = json.dumps([
+            row(10, pending=1) + ["captcha"], row(10, pending=1) + ["https://example.org/private"],
+            row(10) + [False], row(10) + [False], 1, 0, 1, 0,
+        ]).encode()
+        snapshot = source_probe.snapshot()
+        assert snapshot["goszakupki_by_reason"] == "captcha"
+        assert snapshot["goszakupki_by"] == row(10, pending=1)
+        assert "private" not in repr(snapshot)
+
+
+def test_captcha_is_distinct_from_redirect_and_reported_once_per_incident(tmp_path):
+    path = tmp_path / "state.json"
+    send = Mock(return_value=(True, 0))
+    for i, reason in enumerate(("verification", "verification", "captcha", "403", "captcha", "verification")):
+        monitor.tick(path, sample(100, icetrade_by=row(90, pending=1), icetrade_by_reason=reason),
+                     100 + i * 60, send)
+    assert send.call_count == 3
+    messages = [call.args[0] for call in send.call_args_list]
+    assert "не подтверждено" in messages[0]
+    assert "Нужна ручная проверка" in messages[1] and "не разблокирует" in messages[1]
+    assert "HTTP 403" in messages[2]
+    monitor.tick(path, sample(600), 600, send)
+    monitor.tick(path, sample(700, icetrade_by=row(600, pending=1), icetrade_by_reason="captcha"), 700, send)
+    assert send.call_count == 5 and "Нужна ручная проверка" in send.call_args.args[0]

@@ -91,8 +91,13 @@ Only the restricted systemd notifier sends messages. It keeps its own
 incident state and delivery queue in /var/lib/source-watch.
 
 - Goszakupki and IceTrade report an access restriction when probe-required
-  exists, even on the first observation. This signal does not identify a
-  specific HTTP code. A later successful global search must be newer than
+  exists, even on the first observation. The marker may carry a fixed
+  diagnostic code for CAPTCHA, verification, HTTP 403 or 429, login,
+  an unexpected redirect or an unrecognised listing. Older markers still
+  trigger the generic alert. Each reason is reported once per open incident.
+  An explicit CAPTCHA path, title or verification widget increments
+  `captcha_detected`. The monitor never forwards a challenge URL or cookie.
+  A later successful global search must be newer than
   the incident and any success seen while blocked, with both guard keys gone.
 - All four sites report a stale global search after two hours. An empty
   successful search counts as fresh. Profile matches do not affect this test.

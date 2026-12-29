@@ -387,3 +387,44 @@ This command uses local data only and leaves existing matches untouched.
 > доступ к открытым страницам и какие ограничения по частоте и объёму
 > действуют? Какие данные о времени запроса и идентификаторе ошибки нужны
 > для проверки отказов? Спасибо!
+
+### Vitebsk discovery pilot
+
+Set `VITEBSK_PILOT=true` in the BY environment and recreate worker and scheduler
+together. The existing half-hour job starts with Goszakupki. The configured
+CRM and market profiles share discovery and local routing. Their individual
+scheduled HTTP jobs are suppressed. Other independently scheduled customers
+keep their own settings. The shared feed becomes regional for all consumers.
+Existing publications, decisions and result tracking remain intact.
+
+Each site rotates its own terms after commit. Goszakupki and IceTrade send
+region 2 on every search, including the first recovery page. Only the normal
+single probe may resume a paused source. Up to three pages are read, with
+the last slot available for continuation. Check `vitebsk_pages`,
+`vitebsk_partial`, `vitebsk_restart`, `vitebsk_depth_limit`, and the
+`belzakupki:vitebsk:v1:<site>` cursor. GIAS and BUTB search the first page
+per term and check the purchaser region locally before detail collection.
+Unknown locations can be missed. These filters cannot establish the exact
+work address. Unrelated detail tasks wait and general evidence recovery is
+suspended during the pilot. Use the actual search log and market health
+timestamps for progress. Separate profile schedules do not run in this mode.
+To restore the previous feed, set the flag to false and recreate both services.
+Do not reset access guards or delete earlier cursors.
+
+### Ручная проверка на HONOR
+
+Для просмотра сайтов вручную используйте Windows App через Tailscale
+и учётную запись mvn на HONOR. Ярлыки BelZakupki открывают окна Edge
+с отдельным профилем. RDP даёт доступ ко всему рабочему столу этой учётной
+записи. Вход в Edge не меняет сессию HTTPX.
+
+Для отдельного проекта доступа к одной вкладке сначала согласуйте
+разрешённый способ работы с площадкой. Поиск должен начинаться в том же
+интерактивном браузере, который увидит оператор. При проверке доступа
+остановить действия, уведомить владельца через DevBot и дать ему открыть
+только нужное окно после авторизации в частной сети. Сам оператор проходит
+проверку на сайте. Доступ к окну прекращается по таймауту. Ссылка не должна
+давать доступ сама по себе. Не передавать cookies, снимки экрана или данные
+проверки через Telegram. Для возобновления требуется валидная выдача с
+ожидаемыми фильтрами и соблюдение пауз площадки. Не считать переход по
+ссылке подтверждением доступа.

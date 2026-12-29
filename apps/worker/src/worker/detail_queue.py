@@ -9,6 +9,7 @@ from sqlalchemy import case, select
 
 from belzakupki_db.integration_scope import isolated_market_profile_ids
 from belzakupki_db.models import DetailTask, SearchProfile, Tender, TenderMatch, TenderSource
+from worker import vitebsk_pilot
 from worker.collection_metrics import count
 from worker.gias_evidence import find_mirrors, from_mirror
 from worker.load_control import has_capacity
@@ -77,6 +78,9 @@ def _batch(session, source, now):
         session.commit()
         count(source, "detail_expired", len(expired))
     due = due.where(Tender.deadline_at.is_(None) | (Tender.deadline_at > now))
+    if vitebsk_pilot.enabled():
+        due = due.where(Tender.raw_data["search_regions"][0].as_string() == "2",
+                        DetailTask.priority == 0)
     # Reserve one slot for old work even under a constant influx of new matches.
     urgent = case((Tender.deadline_at <= now + timedelta(hours=12), 0), else_=1)
     first = list(session.scalars(due.order_by(urgent, DetailTask.priority,
@@ -99,6 +103,9 @@ def _offline_batch(session, redis, now, first):
                   DetailTask.completed_at.is_(None), DetailTask.ready_at <= now,
                   DetailTask.tender_id.not_in(first), Tender.deadline_at > now)
            .order_by(DetailTask.tender_id).limit(24))
+    if vitebsk_pilot.enabled():
+        due = due.where(Tender.raw_data["search_regions"][0].as_string() == "2",
+                        DetailTask.priority == 0)
     rows = list(session.scalars(due.where(DetailTask.tender_id > after)))
     if after and not rows:
         rows = list(session.scalars(due))
